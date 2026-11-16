@@ -2,16 +2,19 @@ export type PlantSpecies = 'monstera' | 'succulent' | 'basil' | 'snake_plant'
 
 export type PlantEmotion = 'happy' | 'thirsty' | 'hot' | 'sad' | 'warning'
 
-export type DataSource = 'simulated' | 'esp32'
+export type DataSource = 'simulated' | 'esp32' | 'firebase'
 
 export interface SensorData {
   soilMoisture: number // 0 - 100%
-  temperature: number // Celsius
-  humidity: number // 0 - 100%
+  temperature: number // Celsius (-1 if invalid or disconnected)
+  humidity: number // 0 - 100% (-1 if invalid or disconnected)
   light: number // 0 - 1023 (LDR raw analog reading)
   waterLevel: number // 0 - 100% (tank percentage)
   timestamp: string // ISO string
   source: DataSource
+  dhtOk?: boolean
+  hasSoil?: boolean
+  hasWater?: boolean
 }
 
 export interface PlantProfile {
