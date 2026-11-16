@@ -110,9 +110,9 @@ export const HomePage: React.FC<HomePageProps> = ({
 
           <button
             onClick={onTriggerQuickWater}
-            disabled={pumpState.isPumpRunning || pumpState.status === 'cooldown' || sensorData.waterLevel < 20}
+            disabled={pumpState.isPumpRunning || pumpState.status === 'cooldown' || sensorData.waterLevel <= 0}
             className={`flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-xs transition-all cursor-pointer active:scale-95 ${
-              sensorData.waterLevel < 20
+              sensorData.waterLevel <= 0
                 ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
                 : pumpState.isPumpRunning
                 ? 'bg-sky-600 text-white animate-pulse'
@@ -123,8 +123,8 @@ export const HomePage: React.FC<HomePageProps> = ({
             <span>
               {pumpState.isPumpRunning
                 ? 'Watering in Progress...'
-                : sensorData.waterLevel < 20
-                ? 'Tank Empty (Locked)'
+                : sensorData.waterLevel <= 0
+                ? 'No Water — Pump Blocked'
                 : 'Quick Water (5s)'}
             </span>
           </button>
@@ -173,11 +173,13 @@ export const HomePage: React.FC<HomePageProps> = ({
               <Thermometer className="w-4 h-4 text-amber-500" />
             </div>
             <div className="flex items-baseline gap-1">
-              <span className="text-xl font-bold text-slate-800">{sensorData.temperature}</span>
+              <span className="text-xl font-bold text-slate-800">
+                {sensorData.temperature >= 0 ? sensorData.temperature : '--'}
+              </span>
               <span className="text-xs font-semibold text-slate-400">°C</span>
             </div>
             <p className="text-[11px] text-slate-500 mt-1">
-              Target: {profile.preferredTemp.min}–{profile.preferredTemp.max}°C
+              {sensorData.temperature >= 0 ? `Target: ${profile.preferredTemp.min}–${profile.preferredTemp.max}°C` : 'DHT11 not responding'}
             </p>
           </div>
 
@@ -191,11 +193,13 @@ export const HomePage: React.FC<HomePageProps> = ({
               <Wind className="w-4 h-4 text-sky-500" />
             </div>
             <div className="flex items-baseline gap-1">
-              <span className="text-xl font-bold text-slate-800">{sensorData.humidity}</span>
+              <span className="text-xl font-bold text-slate-800">
+                {sensorData.humidity >= 0 ? sensorData.humidity : '--'}
+              </span>
               <span className="text-xs font-semibold text-slate-400">%</span>
             </div>
             <p className="text-[11px] text-slate-500 mt-1">
-              Target: {profile.preferredHumidity.min}–{profile.preferredHumidity.max}%
+              {sensorData.humidity >= 0 ? `Target: ${profile.preferredHumidity.min}–${profile.preferredHumidity.max}%` : 'RH Offline'}
             </p>
           </div>
 

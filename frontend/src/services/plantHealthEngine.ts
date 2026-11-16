@@ -31,7 +31,11 @@ export function assessPlantHealth(
 
   // 2. Temperature
   let tempScore = 100
-  if (sensor.temperature > profile.preferredTemp.max + 4) {
+  if (sensor.temperature < 0) {
+    // DHT11 sensor disconnected or unread - neutral fallback
+    tempScore = 85
+    paramStatus.temperature = 'optimal'
+  } else if (sensor.temperature > profile.preferredTemp.max + 4) {
     paramStatus.temperature = 'critical'
     tempScore = Math.max(25, 100 - (sensor.temperature - profile.preferredTemp.max) * 8)
   } else if (sensor.temperature > profile.preferredTemp.max) {
@@ -47,7 +51,11 @@ export function assessPlantHealth(
 
   // 3. Humidity
   let humidityScore = 100
-  if (sensor.humidity < profile.preferredHumidity.min - 15) {
+  if (sensor.humidity < 0) {
+    // DHT11 sensor disconnected or unread - neutral fallback
+    humidityScore = 85
+    paramStatus.humidity = 'optimal'
+  } else if (sensor.humidity < profile.preferredHumidity.min - 15) {
     paramStatus.humidity = 'warning'
     humidityScore = 65
   } else if (sensor.humidity < profile.preferredHumidity.min) {
@@ -118,7 +126,12 @@ export function assessPlantHealth(
   const recommendations: string[] = []
   let speechBubble = ''
 
-  if (emotion === 'warning') {
+  if (sensor.soilMoisture <= 0 && sensor.waterLevel <= 0) {
+    emotion = 'warning'
+    speechBubble = `Critical: No moisture (0%) and empty reservoir (0%)! Please insert sensor probe into soil and refill the water tank.`
+    recommendations.push('Refill water reservoir tank with fresh water.')
+    recommendations.push('Insert capacitive soil moisture sensor firmly into plant soil.')
+  } else if (emotion === 'warning') {
     speechBubble = `Heads up! My water reservoir is down to ${sensor.waterLevel}%. Please refill it so I can stay hydrated!`
     recommendations.push('Refill the water reservoir tank.')
   } else if (emotion === 'thirsty') {

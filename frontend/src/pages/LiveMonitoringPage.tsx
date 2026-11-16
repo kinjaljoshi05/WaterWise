@@ -123,8 +123,14 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({
         <div className="flex items-center gap-2 self-start md:self-auto text-xs text-slate-500 bg-white px-3 py-1.5 rounded-2xl border border-slate-200 shadow-2xs">
           <Clock className="w-3.5 h-3.5 text-slate-400" />
           <span>Last polled: {new Date(sensorData.timestamp).toLocaleTimeString()}</span>
-          <span className="font-semibold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded text-[10px]">
-            {sensorData.source.toUpperCase()}
+          <span className={`font-semibold px-1.5 py-0.5 rounded text-[10px] ${
+            sensorData.source === 'firebase'
+              ? 'text-sky-700 bg-sky-50 border border-sky-200'
+              : sensorData.source === 'esp32'
+              ? 'text-emerald-700 bg-emerald-50 border border-emerald-200'
+              : 'text-amber-700 bg-amber-50 border border-amber-200'
+          }`}>
+            {sensorData.source === 'firebase' ? 'CLOUD (FIREBASE)' : sensorData.source === 'esp32' ? 'LIVE ESP32' : 'SIMULATED'}
           </span>
         </div>
       </div>
@@ -174,7 +180,7 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({
 
           <div className="flex justify-between text-[11px] text-slate-500 font-medium">
             <span>Water threshold: {profile.wateringThreshold}%</span>
-            <span>Ideal: {profile.preferredMoisture.min}–{profile.preferredMoisture.max}%</span>
+            <span>{sensorData.soilMoisture === 0 ? '⚠️ In Air / Dry Soil' : `Ideal: ${profile.preferredMoisture.min}–${profile.preferredMoisture.max}%`}</span>
           </div>
         </div>
 
@@ -202,7 +208,7 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({
 
           <div className="flex items-baseline gap-1 my-2">
             <span className="text-3xl font-extrabold text-slate-800">
-              {sensorData.temperature}
+              {sensorData.temperature >= 0 ? sensorData.temperature : '--'}
             </span>
             <span className="text-sm font-semibold text-slate-400">°C</span>
           </div>
@@ -210,20 +216,24 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({
           <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden my-2">
             <div
               className={`h-full transition-all duration-500 ${
-                sensorData.temperature > profile.preferredTemp.max
+                sensorData.temperature < 0
+                  ? 'bg-slate-300'
+                  : sensorData.temperature > profile.preferredTemp.max
                   ? 'bg-rose-500'
                   : sensorData.temperature < profile.preferredTemp.min
                   ? 'bg-sky-400'
                   : 'bg-amber-500'
               }`}
               style={{
-                width: `${Math.min(100, Math.max(0, ((sensorData.temperature - 10) / 35) * 100))}%`,
+                width: sensorData.temperature >= 0
+                  ? `${Math.min(100, Math.max(0, ((sensorData.temperature - 10) / 35) * 100))}%`
+                  : '0%',
               }}
             />
           </div>
 
           <div className="flex justify-between text-[11px] text-slate-500 font-medium">
-            <span>Target: {profile.preferredTemp.min}–{profile.preferredTemp.max}°C</span>
+            <span>{sensorData.temperature >= 0 ? `Target: ${profile.preferredTemp.min}–${profile.preferredTemp.max}°C` : 'DHT11 not responding'}</span>
             <span>Range: 10–45°C</span>
           </div>
         </div>
@@ -252,20 +262,20 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({
 
           <div className="flex items-baseline gap-1 my-2">
             <span className="text-3xl font-extrabold text-slate-800">
-              {sensorData.humidity}
+              {sensorData.humidity >= 0 ? sensorData.humidity : '--'}
             </span>
             <span className="text-sm font-semibold text-slate-400">%</span>
           </div>
 
           <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden my-2">
             <div
-              className="h-full bg-sky-500 transition-all duration-500"
-              style={{ width: `${Math.min(100, Math.max(0, sensorData.humidity))}%` }}
+              className={`h-full transition-all duration-500 ${sensorData.humidity >= 0 ? 'bg-sky-500' : 'bg-slate-300'}`}
+              style={{ width: sensorData.humidity >= 0 ? `${Math.min(100, Math.max(0, sensorData.humidity))}%` : '0%' }}
             />
           </div>
 
           <div className="flex justify-between text-[11px] text-slate-500 font-medium">
-            <span>Target: {profile.preferredHumidity.min}–{profile.preferredHumidity.max}%</span>
+            <span>{sensorData.humidity >= 0 ? `Target: ${profile.preferredHumidity.min}–${profile.preferredHumidity.max}%` : 'RH Sensor offline'}</span>
             <span>RH Sensor</span>
           </div>
         </div>
@@ -361,7 +371,15 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({
 
           <div className="flex justify-between text-[11px] text-slate-500 font-medium">
             <span>Low cutoff safety: 20%</span>
-            <span>{sensorData.waterLevel < 20 ? '⚠️ Pump Inhibited' : '✅ Reservoir OK'}</span>
+            <span>
+              {sensorData.waterLevel <= 0 ? (
+                <span className="text-rose-600 font-semibold">⚠️ Tank Empty (Dry)</span>
+              ) : sensorData.waterLevel < 20 ? (
+                <span className="text-rose-600 font-semibold">⚠️ Pump Inhibited</span>
+              ) : (
+                <span className="text-teal-600 font-semibold">✅ Reservoir OK</span>
+              )}
+            </span>
           </div>
         </div>
       </div>
