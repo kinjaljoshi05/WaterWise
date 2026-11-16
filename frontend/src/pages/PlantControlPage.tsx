@@ -5,35 +5,68 @@ import {
   ShieldAlert,
   ShieldCheck,
   Clock,
-  Sliders,
-  AlertTriangle,
-  RotateCcw,
   CheckCircle2,
   StopCircle,
+  Cpu,
+  Flame,
+  Sun,
+  Waves,
+  ToggleLeft,
+  ToggleRight,
 } from 'lucide-react'
 import { PlantProfile, PumpState, SensorData } from '../types/plant'
+import { Esp32Telemetry } from '../services/esp32SerialService'
 
 interface PlantControlPageProps {
   sensorData: SensorData
   profile: PlantProfile
   pumpState: PumpState
+  isEsp32Connected: boolean
+  isFirebaseConnected?: boolean
+  esp32Telemetry: Esp32Telemetry | null
+  bypassTank: boolean
   onToggleAutoWatering: () => void
   onTriggerManualWater: (durationSeconds: number) => void
   onEmergencyStop: () => void
   onUpdateWateringThreshold: (threshold: number) => void
+  onToggleBypassTank: () => void
 }
 
 export const PlantControlPage: React.FC<PlantControlPageProps> = ({
   sensorData,
   profile,
   pumpState,
+  isEsp32Connected,
+  isFirebaseConnected = false,
+  esp32Telemetry,
+  bypassTank,
   onToggleAutoWatering,
   onTriggerManualWater,
   onEmergencyStop,
   onUpdateWateringThreshold,
+  onToggleBypassTank,
 }) => {
   const [selectedDuration, setSelectedDuration] = useState<number>(5)
-  const isTankLow = sensorData.waterLevel < 20
+  const isTankLow = !bypassTank && sensorData.waterLevel < 20
+  const isTankEmpty = sensorData.waterLevel <= 0
+  const isSoilProbeDisconnected = sensorData.soilMoisture <= 0 && (sensorData.source === 'esp32')
+
+  const activeTelemetry: Esp32Telemetry | null = esp32Telemetry || (sensorData.source === 'firebase' ? {
+    soil: sensorData.soilMoisture,
+    soil_raw: 0,
+    temp: sensorData.temperature,
+    hum: sensorData.humidity,
+    dht_ok: sensorData.dhtOk ?? (sensorData.temperature > 0),
+    light: sensorData.light,
+    tank: sensorData.waterLevel,
+    tank_raw: 0,
+    pump: pumpState.isPumpRunning,
+    auto_w: profile.autoWatering,
+    threshold: profile.wateringThreshold,
+    rem_time: pumpState.remainingTimeSeconds,
+    cooldown: 0,
+    bypass_tank: bypassTank,
+  } : null)
 
   const getPumpStatusBadge = () => {
     switch (pumpState.status) {
@@ -65,7 +98,7 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             IDLE / READY
           </span>
         )
-    }
+      }
   }
 
   return (
@@ -75,21 +108,107 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
         <div>
           <h2 className="text-xl font-bold text-slate-800">Irrigation & Pump Control</h2>
           <p className="text-xs text-slate-500">
-            Local ESP32 relay safety guard with automatic low-tank lockout
+            {isEsp32Connected
+              ? 'ESP32 DevKit V1 hardware direct connection (USB Serial 115200 baud)'
+              : isFirebaseConnected
+              ? 'Firebase Cloud Realtime Database active (Remote Over-the-Air IoT Control)'
+              : 'Local simulation mode (Connect ESP32 via USB or Cloud in header for hardware)'}
           </p>
         </div>
         <div>{getPumpStatusBadge()}</div>
       </div>
 
-      {/* Safety Alert if Tank Low */}
-      {isTankLow && (
+      {/* Real-Time Hardware / Cloud Diagnostic Bar */}
+      {(isEsp32Connected || isFirebaseConnected) && activeTelemetry && (
+        <div className="bg-slate-900 text-slate-100 p-4 rounded-3xl border border-slate-800 shadow-md">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-emerald-400 animate-pulse" />
+              <span className="text-xs font-bold tracking-wider uppercase text-emerald-400">
+                {isFirebaseConnected && !isEsp32Connected ? 'Firebase Cloud Live IoT Telemetry' : 'ESP32 Hardware Direct Telemetry'}
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">
+              {isFirebaseConnected && !isEsp32Connected ? 'Backend: Firebase RTDB Cloud' : 'Port: USB Serial (115200)'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3 text-xs">
+            <div className="bg-slate-800/60 p-2.5 rounded-2xl border border-slate-700/50">
+              <span className="text-[10px] text-slate-400 block uppercase font-semibold">Soil ADC / %</span>
+              <span className="text-base font-bold text-sky-300">
+                {activeTelemetry.soil}% <span className="text-[11px] text-slate-400">({activeTelemetry.soil_raw})</span>
+              </span>
+            </div>
+
+            <div className="bg-slate-800/60 p-2.5 rounded-2xl border border-slate-700/50">
+              <span className="text-[10px] text-slate-400 block uppercase font-semibold">DHT11 Temp / Hum</span>
+              <span className="text-base font-bold text-emerald-300">
+                {activeTelemetry.dht_ok
+                  ? `${activeTelemetry.temp}°C / ${activeTelemetry.hum}%`
+                  : 'DHT11 disconnected'}
+              </span>
+            </div>
+
+            <div className="bg-slate-800/60 p-2.5 rounded-2xl border border-slate-700/50">
+              <span className="text-[10px] text-slate-400 block uppercase font-semibold">Light LDR</span>
+              <span className="text-base font-bold text-yellow-300">
+                {activeTelemetry.light} <span className="text-[10px] text-slate-400">raw</span>
+              </span>
+            </div>
+
+            <div className="bg-slate-800/60 p-2.5 rounded-2xl border border-slate-700/50">
+              <span className="text-[10px] text-slate-400 block uppercase font-semibold">Tank Level</span>
+              <span className="text-base font-bold text-teal-300">
+                {activeTelemetry.tank}% <span className="text-[10px] text-slate-400">({activeTelemetry.tank_raw})</span>
+              </span>
+            </div>
+          </div>
+
+          <div className="mt-3 pt-2 border-t border-slate-800 flex items-center justify-between text-xs">
+            <span className="text-slate-400">
+              Bypass Tank Check (Allow pump when water sensor is dry):
+            </span>
+            <button
+              onClick={onToggleBypassTank}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-full font-bold text-xs transition-colors cursor-pointer ${
+                bypassTank ? 'bg-emerald-500 text-white' : 'bg-slate-700 text-slate-300'
+              }`}
+            >
+              {bypassTank ? 'BYPASS ACTIVE' : 'TANK CHECK ENFORCED'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Safety Alert if Tank Empty or Low */}
+      {(isTankEmpty || isTankLow) && (
         <div className="p-4 rounded-3xl bg-rose-50 border-2 border-rose-200 text-rose-900 shadow-xs flex items-start gap-3">
           <ShieldAlert className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <h4 className="font-bold text-sm">PUMP LOCKOUT ACTIVE: RESERVOIR CRITICALLY LOW</h4>
+            <h4 className="font-bold text-sm">
+              {isTankEmpty ? 'PUMP BLOCKED: NO WATER DETECTED IN TANK' : 'PUMP LOCKOUT ACTIVE: RESERVOIR CRITICALLY LOW'}
+            </h4>
             <p className="text-xs text-rose-800 leading-relaxed">
-              The water reservoir is at <strong>{sensorData.waterLevel}%</strong> (below the 20% safety floor).
-              To prevent mini DC submersible pump burnout from dry running, all automatic and manual watering commands are hardware-inhibited until the reservoir is refilled.
+              {isTankEmpty ? (
+                <>The water reservoir reads <strong>0%</strong> (no water detected by sensor). The pump will NOT run — both automatic and manual — to prevent dry-run damage. Fill the tank with water first.</>
+              ) : (
+                <>The water reservoir is at <strong>{sensorData.waterLevel}%</strong> (below the 20% safety floor). To prevent mini DC submersible pump burnout from dry running, all automatic and manual watering commands are hardware-inhibited until the reservoir is refilled.</>
+              )}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Warning if Soil probe appears disconnected */}
+      {isSoilProbeDisconnected && (
+        <div className="p-4 rounded-3xl bg-amber-50 border-2 border-amber-200 text-amber-900 shadow-xs flex items-start gap-3">
+          <ShieldAlert className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h4 className="font-bold text-sm">SOIL SENSOR: NO MOISTURE DETECTED (0%)</h4>
+            <p className="text-xs text-amber-800 leading-relaxed">
+              The capacitive soil probe reads 0% — this means it is either <strong>in air</strong>, <strong>in completely dry soil</strong>, or <strong>disconnected</strong>.
+              Auto-watering will not trigger until the probe detects actual soil moisture. Insert the probe firmly into moist plant soil.
             </p>
           </div>
         </div>
@@ -106,7 +225,9 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
               </div>
               <div>
                 <h3 className="font-bold text-slate-800 text-sm">Manual Irrigation</h3>
-                <p className="text-xs text-slate-400">Trigger on-demand watering cycle</p>
+                <p className="text-xs text-slate-400">
+                  {isEsp32Connected ? 'Send direct hardware pulse to ESP32 Relay' : 'Trigger on-demand watering cycle'}
+                </p>
               </div>
             </div>
           </div>
@@ -139,9 +260,9 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             <button
               type="button"
               onClick={() => onTriggerManualWater(selectedDuration)}
-              disabled={isTankLow || pumpState.isPumpRunning || pumpState.status === 'cooldown'}
+              disabled={isTankEmpty || isTankLow || pumpState.isPumpRunning || pumpState.status === 'cooldown'}
               className={`flex-1 py-3 px-4 rounded-2xl font-bold text-sm shadow-xs flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 ${
-                isTankLow
+                isTankEmpty || isTankLow
                   ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                   : pumpState.isPumpRunning
                   ? 'bg-sky-600 text-white animate-pulse'
@@ -153,40 +274,33 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
               <Droplet className="w-4 h-4" />
               <span>
                 {pumpState.isPumpRunning
-                  ? `Pumping (${pumpState.remainingTimeSeconds}s)...`
+                  ? `Pump Running (${pumpState.remainingTimeSeconds}s)`
                   : pumpState.status === 'cooldown'
                   ? `Cooldown (${pumpState.remainingTimeSeconds}s)`
-                  : isTankLow
-                  ? 'Watering Blocked'
-                  : `Start ${selectedDuration}s Watering`}
+                  : isTankEmpty
+                  ? 'Tank Empty — Pump Blocked'
+                  : `Start Irrigation (${selectedDuration}s)`}
               </span>
             </button>
 
             {/* Emergency Stop Button */}
-            {pumpState.isPumpRunning && (
-              <button
-                type="button"
-                onClick={onEmergencyStop}
-                className="py-3 px-4 bg-rose-600 hover:bg-rose-700 text-white rounded-2xl font-bold text-sm shadow-xs flex items-center gap-1.5 transition-all cursor-pointer"
-                title="Immediate Pump Kill-switch"
-              >
-                <StopCircle className="w-4 h-4" />
-                <span>STOP</span>
-              </button>
-            )}
-          </div>
-
-          <div className="text-[11px] text-slate-500 bg-slate-50 p-2.5 rounded-xl border border-slate-100 flex items-center justify-between">
-            <span>Cooldown safety gap:</span>
-            <span className="font-semibold text-slate-700">30 seconds between cycles</span>
+            <button
+              type="button"
+              onClick={onEmergencyStop}
+              className="px-4 py-3 rounded-2xl font-bold text-sm bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-98"
+              title="Immediately force de-energize the pump relay"
+            >
+              <StopCircle className="w-4 h-4 text-rose-600" />
+              <span>Stop</span>
+            </button>
           </div>
         </div>
 
-        {/* Automatic Smart Watering Mode Card */}
+        {/* Autonomous Watering Automation Card */}
         <div className="bg-white p-5 rounded-3xl border border-slate-100 shadow-2xs space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-2xl bg-teal-50 text-teal-600 flex items-center justify-center">
+              <div className="w-10 h-10 rounded-2xl bg-sky-50 text-sky-600 flex items-center justify-center">
                 <Power className="w-5 h-5" />
               </div>
               <div>
@@ -208,7 +322,7 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
           </div>
 
           <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100 text-xs text-slate-600 leading-relaxed">
-            When enabled, the ESP32 automatically energizes the relay whenever capacitive moisture drops below the threshold and reservoir water is verified.
+            When enabled, the ESP32 automatically energizes the relay whenever capacitive moisture drops below the threshold (detects dry soil) and reservoir water is verified.
           </div>
 
           {/* Moisture Trigger Threshold Slider */}
@@ -250,12 +364,11 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
         </p>
         <ul className="list-disc pl-5 space-y-1 text-emerald-800">
           <li><strong>Relay Active-LOW Guard:</strong> Output pin starts HIGH to prevent unintended startup pulsing.</li>
-          <li><strong>Hard Timer Limit:</strong> Even if cloud connection drops, pump shuts off strictly after 5,000 ms.</li>
-          <li><strong>Dry-Run Interlock:</strong> If water level is &lt; 20%, relay trigger commands are locally rejected.</li>
-          <li><strong>Enforced Cooldown:</strong> 30,000 ms mandatory rest period prevents over-saturation and pump fatigue.</li>
+          <li><strong>Hard Timer Limit:</strong> Even if connection drops, pump shuts off strictly after runtime limit.</li>
+          <li><strong>Dry-Run Interlock:</strong> If water level is &lt; 20%, relay trigger commands can be locally protected.</li>
+          <li><strong>Enforced Cooldown:</strong> 20,000 ms mandatory rest period prevents over-saturation and pump fatigue.</li>
         </ul>
       </div>
     </div>
   )
 }
-

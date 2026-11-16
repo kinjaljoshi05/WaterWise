@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect } from 'react'
 import {
   ChatMessage,
   HistoryPoint,
@@ -16,6 +16,8 @@ import {
   SCENARIO_PRESETS,
 } from './services/simulationEngine'
 import { generatePlantResponse } from './services/chatEngine'
+import { esp32SerialService, Esp32Telemetry } from './services/esp32SerialService'
+import { firebaseCloudService } from './services/firebaseService'
 
 import { Header } from './components/Header'
 import { Navigation, NavTab } from './components/Navigation'
@@ -36,10 +38,34 @@ export const App: React.FC = () => {
   const [profile, setProfile] = useState<PlantProfile>(DEFAULT_PROFILE)
 
   // Simulation & Sensor Data
+  // By default, Simulation is DISABLED so system operates strictly on LIVE ESP32 hardware
+  const [isSimulationActive, setIsSimulationActive] = useState<boolean>(false)
   const [currentScenario, setCurrentScenario] = useState<SimulationScenario>('healthy')
-  const [isAutoFluctuating, setIsAutoFluctuating] = useState<boolean>(true)
+  const [isAutoFluctuating, setIsAutoFluctuating] = useState<boolean>(false)
   const [isSimModalOpen, setIsSimModalOpen] = useState<boolean>(false)
-  const [sensorData, setSensorData] = useState<SensorData>(() => createInitialSensorData('healthy'))
+  
+  // Real live sensor baseline (0% moisture, 0% tank, disconnected DHT) - values only show when real sensors detect water/soil
+  const [sensorData, setSensorData] = useState<SensorData>(() => ({
+    soilMoisture: 0,
+    temperature: -1,
+    humidity: -1,
+    light: 0,
+    waterLevel: 0,
+    timestamp: new Date().toISOString(),
+    source: 'esp32',
+    hasSoil: false,
+    hasWater: false,
+    dhtOk: false,
+  }))
+
+  // ESP32 Hardware Link State
+  const [isEsp32Connected, setIsEsp32Connected] = useState<boolean>(false)
+  const [isConnectingSerial, setIsConnectingSerial] = useState<boolean>(false)
+  const [esp32Telemetry, setEsp32Telemetry] = useState<Esp32Telemetry | null>(null)
+  const [bypassTank, setBypassTank] = useState<boolean>(true)
+
+  // Firebase Realtime Cloud Link State
+  const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false)
 
   // Historical Telemetry snapshots for charts
   const [history, setHistory] = useState<HistoryPoint[]>(() => {
@@ -97,20 +123,255 @@ export const App: React.FC = () => {
     },
   ])
 
+  // Helper to add events
+  const addEvent = (
+    type: 'watering' | 'alert' | 'mode_change' | 'system',
+    title: string,
+    description: string,
+    severity: 'info' | 'warning' | 'critical' | 'success'
+  ) => {
+    const newEvt: PlantEvent = {
+      id: `evt-${Date.now()}-${Math.random()}`,
+      timestamp: new Date().toISOString(),
+      type,
+      title,
+      description,
+      severity,
+    }
+    setEvents((prev) => [newEvt, ...prev.slice(0, 49)])
+
+    // Log to Firebase Cloud database if configured
+    if (firebaseCloudService.isConfigured()) {
+      firebaseCloudService.logEvent(newEvt)
+    }
+  }
+
+  // ==========================================================
+  // REAL-TIME FIREBASE CLOUD IOT INTEGRATION
+  // ==========================================================
+  useEffect(() => {
+    if (!firebaseCloudService.isConfigured()) return
+
+    const unsubCloudStatus = firebaseCloudService.onCloudStatus((connected, err) => {
+      setIsFirebaseConnected(connected)
+      if (connected) {
+        addEvent('system', 'Firebase Cloud Connected', 'Live cloud database synchronized.', 'success')
+      } else if (err) {
+        addEvent('alert', 'Firebase Cloud Notice', err, 'warning')
+      }
+    })
+
+    const unsubCloudTelemetry = firebaseCloudService.onTelemetry((telemetry) => {
+      // If direct USB cable is active or user explicitly toggled simulation, don't overwrite
+      if (isSimulationActive || isEsp32Connected) return
+
+      setEsp32Telemetry(telemetry)
+
+      setSensorData(() => {
+        const newTemp = telemetry.dht_ok && telemetry.temp > 0 ? telemetry.temp : -1
+        const newHum = telemetry.dht_ok && telemetry.hum > 0 ? telemetry.hum : -1
+
+        return {
+          soilMoisture: telemetry.soil,
+          temperature: newTemp,
+          humidity: newHum,
+          light: telemetry.light,
+          waterLevel: telemetry.tank,
+          timestamp: new Date().toISOString(),
+          source: 'firebase',
+          dhtOk: telemetry.dht_ok,
+          hasSoil: telemetry.has_soil ?? (telemetry.soil > 0),
+          hasWater: telemetry.has_water ?? (telemetry.tank > 0),
+        }
+      })
+
+      // Sync Pump State directly from Cloud
+      setPumpState((prev) => {
+        const isRunning = telemetry.pump
+        const isCooldown = !isRunning && telemetry.cooldown > 0
+        const status = isRunning ? 'watering' : (isCooldown ? 'cooldown' : 'idle')
+        const remaining = isRunning ? telemetry.rem_time : (isCooldown ? telemetry.cooldown : 0)
+        const completedWatering = prev.isPumpRunning && !isRunning
+
+        return {
+          status,
+          isPumpRunning: isRunning,
+          remainingTimeSeconds: remaining,
+          lastWateredTime: isRunning ? new Date().toISOString() : prev.lastWateredTime,
+          totalWateringsToday: completedWatering ? prev.totalWateringsToday + 1 : prev.totalWateringsToday,
+        }
+      })
+
+      // Update rolling history
+      const now = new Date()
+      const newPoint: HistoryPoint = {
+        time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        moisture: telemetry.soil,
+        temperature: telemetry.temp > 0 ? telemetry.temp : 24.0,
+        humidity: telemetry.hum > 0 ? telemetry.hum : 50.0,
+        light: telemetry.light,
+        healthScore: telemetry.soil > 30 ? 90 : 45,
+      }
+      setHistory((prevHistory) => [...prevHistory.slice(-24), newPoint])
+      firebaseCloudService.logHistoryPoint(newPoint)
+    })
+
+    return () => {
+      unsubCloudStatus()
+      unsubCloudTelemetry()
+    }
+  }, [isSimulationActive, isEsp32Connected])
+
+  // ==========================================================
+  // REAL-TIME ESP32 SERIAL INTEGRATION
+  // ==========================================================
+  useEffect(() => {
+    const unsubTelemetry = esp32SerialService.onTelemetry((telemetry) => {
+      setEsp32Telemetry(telemetry)
+
+      // Map ESP32 real-time telemetry to Frontend SensorData
+      setSensorData(() => {
+        const newTemp = telemetry.dht_ok && telemetry.temp > 0 ? telemetry.temp : -1
+        const newHum = telemetry.dht_ok && telemetry.hum > 0 ? telemetry.hum : -1
+
+        return {
+          soilMoisture: telemetry.soil,
+          temperature: newTemp,
+          humidity: newHum,
+          light: telemetry.light,
+          waterLevel: telemetry.tank,
+          timestamp: new Date().toISOString(),
+          source: 'esp32',
+          dhtOk: telemetry.dht_ok,
+          hasSoil: telemetry.has_soil ?? (telemetry.soil > 0),
+          hasWater: telemetry.has_water ?? (telemetry.tank > 0),
+        }
+      })
+
+      // Sync Pump State directly with ESP32
+      setPumpState((prev) => {
+        const isRunning = telemetry.pump
+        const isCooldown = !isRunning && telemetry.cooldown > 0
+        const status = isRunning ? 'watering' : (isCooldown ? 'cooldown' : 'idle')
+        const remaining = isRunning ? telemetry.rem_time : (isCooldown ? telemetry.cooldown : 0)
+
+        // Increment count when transitioning from running to not running
+        const completedWatering = prev.isPumpRunning && !isRunning
+        return {
+          status,
+          isPumpRunning: isRunning,
+          remainingTimeSeconds: remaining,
+          lastWateredTime: isRunning ? new Date().toISOString() : prev.lastWateredTime,
+          totalWateringsToday: completedWatering ? prev.totalWateringsToday + 1 : prev.totalWateringsToday,
+        }
+      })
+
+      // Add point to rolling history graph every 4s
+      const now = new Date()
+      setHistory((prevHistory) => [
+        ...prevHistory.slice(-24),
+        {
+          time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          moisture: telemetry.soil,
+          temperature: telemetry.temp > 0 ? telemetry.temp : 24.0,
+          humidity: telemetry.hum > 0 ? telemetry.hum : 50.0,
+          light: telemetry.light,
+          healthScore: telemetry.soil > 30 ? 90 : 45,
+        },
+      ])
+    })
+
+    const unsubConnection = esp32SerialService.onConnectionChange((connected, err) => {
+      setIsEsp32Connected(connected)
+      setIsConnectingSerial(false)
+      if (connected) {
+        addEvent('system', 'ESP32 Connected via USB', 'Real-time telemetry link active at 115200 baud.', 'success')
+      } else if (err) {
+        addEvent('alert', 'ESP32 Connection Error', err, 'warning')
+      } else {
+        addEvent('system', 'ESP32 Disconnected', 'Switched back to local simulation mode.', 'info')
+      }
+    })
+
+    return () => {
+      unsubTelemetry()
+      unsubConnection()
+    }
+  }, [])
+
+  // Connect to ESP32 handler
+  const handleConnectEsp32 = async () => {
+    setIsConnectingSerial(true)
+    try {
+      await esp32SerialService.connect()
+    } catch (err: any) {
+      console.warn('Connect canceled or failed:', err)
+      setIsConnectingSerial(false)
+    }
+  }
+
+  // Disconnect from ESP32 handler
+  const handleDisconnectEsp32 = async () => {
+    await esp32SerialService.disconnect()
+    setIsEsp32Connected(false)
+    setEsp32Telemetry(null)
+  }
+
   // Compute live plant health & emotion
   const healthAssessment = assessPlantHealth(sensorData, profile)
 
-  // 1. Organic Sensor Fluctuation & History Rolling Buffer
+  // Toggle Simulation Engine
+  const handleToggleSimulation = () => {
+    setIsSimulationActive((prev) => {
+      const next = !prev
+      if (next) {
+        setIsAutoFluctuating(true)
+        setSensorData(createInitialSensorData(currentScenario))
+        addEvent('mode_change', 'Simulation Mode Activated', 'Synthesized sensor preset scenarios enabled.', 'info')
+      } else {
+        setIsAutoFluctuating(false)
+        if (esp32Telemetry) {
+          setSensorData({
+            soilMoisture: esp32Telemetry.soil,
+            temperature: esp32Telemetry.dht_ok && esp32Telemetry.temp > 0 ? esp32Telemetry.temp : -1,
+            humidity: esp32Telemetry.dht_ok && esp32Telemetry.hum > 0 ? esp32Telemetry.hum : -1,
+            light: esp32Telemetry.light,
+            waterLevel: esp32Telemetry.tank,
+            timestamp: new Date().toISOString(),
+            source: 'esp32',
+            dhtOk: esp32Telemetry.dht_ok,
+            hasSoil: esp32Telemetry.has_soil ?? (esp32Telemetry.soil > 0),
+            hasWater: esp32Telemetry.has_water ?? (esp32Telemetry.tank > 0),
+          })
+        } else {
+          setSensorData({
+            soilMoisture: 0,
+            temperature: -1,
+            humidity: -1,
+            light: 0,
+            waterLevel: 0,
+            timestamp: new Date().toISOString(),
+            source: 'esp32',
+            hasSoil: false,
+            hasWater: false,
+            dhtOk: false,
+          })
+        }
+        addEvent('mode_change', 'Simulation Stopped', 'Operating strictly on live hardware sensor telemetry.', 'success')
+      }
+      return next
+    })
+  }
+
+  // 1. Organic Sensor Fluctuation (ONLY active when Simulation is active AND NOT connected to real ESP32)
   useEffect(() => {
-    if (!isAutoFluctuating) return
+    if (!isSimulationActive || isEsp32Connected || !isAutoFluctuating) return
 
     const timer = setInterval(() => {
       setSensorData((prev) => {
-        // Do not drift while pump is actively watering
         if (pumpState.isPumpRunning) return prev
         const updated = applyFluctuation(prev)
 
-        // Append to rolling history
         const now = new Date()
         const newPoint: HistoryPoint = {
           time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
@@ -127,29 +388,28 @@ export const App: React.FC = () => {
     }, 4000)
 
     return () => clearInterval(timer)
-  }, [isAutoFluctuating, pumpState.isPumpRunning, healthAssessment.score])
+  }, [isSimulationActive, isEsp32Connected, isAutoFluctuating, pumpState.isPumpRunning, healthAssessment.score])
 
-  // 2. Autonomous Watering Logic (Local Microcontroller Emulation)
+  // 2. Autonomous Watering Logic (Simulation only, ESP32 handles its own auto-watering)
   useEffect(() => {
+    if (!isSimulationActive || isEsp32Connected) return // Real ESP32 controls its own auto-watering
     if (!profile.autoWatering) return
     if (pumpState.status !== 'idle' || pumpState.isPumpRunning) return
 
-    // Trigger auto watering if soil is dry AND water reservoir is safe
     if (sensorData.soilMoisture < profile.wateringThreshold && sensorData.waterLevel >= 20) {
       triggerWateringCycle(5, 'Automatic threshold trigger: Soil dry')
     }
-  }, [sensorData.soilMoisture, sensorData.waterLevel, profile.autoWatering, profile.wateringThreshold, pumpState.status])
+  }, [isEsp32Connected, sensorData.soilMoisture, sensorData.waterLevel, profile.autoWatering, profile.wateringThreshold, pumpState.status])
 
-  // 3. Pump Countdown & Cooldown Timer Tick (1Hz)
+  // 3. Pump Countdown & Cooldown Timer Tick for Simulation Mode
   useEffect(() => {
+    if (isEsp32Connected) return // Real ESP32 manages countdown ticks
     if (pumpState.status === 'idle') return
 
     const interval = setInterval(() => {
       setPumpState((prev) => {
         if (prev.status === 'watering') {
           if (prev.remainingTimeSeconds <= 1) {
-            // Watering completed -> transition to cooldown (30 seconds)
-            // Simulate post-watering moisture bump (+20%) and slight tank depletion (-4%)
             setSensorData((s) => ({
               ...s,
               soilMoisture: Math.min(85, s.soilMoisture + 22),
@@ -191,30 +451,22 @@ export const App: React.FC = () => {
     }, 1000)
 
     return () => clearInterval(interval)
-  }, [pumpState.status])
+  }, [isEsp32Connected, pumpState.status])
 
-  // Helper to add events
-  const addEvent = (
-    type: 'watering' | 'alert' | 'mode_change' | 'system',
-    title: string,
-    description: string,
-    severity: 'info' | 'warning' | 'critical' | 'success'
-  ) => {
-    setEvents((prev) => [
-      {
-        id: `evt-${Date.now()}-${Math.random()}`,
-        timestamp: new Date().toISOString(),
-        type,
-        title,
-        description,
-        severity,
-      },
-      ...prev.slice(0, 49),
-    ])
-  }
-
-  // Watering cycle execution
+  // Watering cycle execution (Dispatches to Hardware if connected, else Cloud, else simulates)
   const triggerWateringCycle = (durationSeconds: number, reason: string) => {
+    if (isEsp32Connected) {
+      esp32SerialService.startWatering(durationSeconds)
+      addEvent('watering', 'ESP32 Pump Activated', `Direct hardware command: ${reason} (${durationSeconds}s).`, 'info')
+      return
+    }
+
+    if (isFirebaseConnected) {
+      firebaseCloudService.startWatering(durationSeconds)
+      addEvent('watering', 'Cloud Pump Activated', `Firebase Remote Command sent to ESP32: ${reason} (${durationSeconds}s).`, 'info')
+      return
+    }
+
     if (sensorData.waterLevel < 20) {
       addEvent('alert', 'Watering Blocked', 'Reservoir below 20% safety threshold.', 'critical')
       return
@@ -225,7 +477,7 @@ export const App: React.FC = () => {
     setPumpState({
       status: 'watering',
       isPumpRunning: true,
-      remainingTimeSeconds: Math.min(5, durationSeconds), // ESP32 hard safety ceiling: 5s
+      remainingTimeSeconds: Math.min(5, durationSeconds),
       lastWateredTime: pumpState.lastWateredTime,
       totalWateringsToday: pumpState.totalWateringsToday,
     })
@@ -235,6 +487,12 @@ export const App: React.FC = () => {
 
   // Emergency Stop Kill Switch
   const handleEmergencyStop = () => {
+    if (isEsp32Connected) {
+      esp32SerialService.stopWatering()
+    }
+    if (isFirebaseConnected) {
+      firebaseCloudService.stopWatering()
+    }
     setPumpState({
       status: 'idle',
       isPumpRunning: false,
@@ -245,17 +503,17 @@ export const App: React.FC = () => {
     addEvent('alert', 'Manual Emergency Stop', 'User triggered immediate pump shutdown.', 'warning')
   }
 
-  // Scenario Selector
+  // Scenario Selector (Simulation)
   const handleSelectScenario = (scenario: SimulationScenario) => {
     setCurrentScenario(scenario)
     const preset = SCENARIO_PRESETS[scenario]
     setSensorData({
       ...preset,
       timestamp: new Date().toISOString(),
-      source: 'simulated',
+      source: isEsp32Connected ? 'esp32' : 'simulated',
     })
 
-    addEvent('system', `Simulation Scenario: ${scenario.toUpperCase()}`, `Updated simulated sensor profile.`, 'info')
+    addEvent('system', `Simulation Scenario: ${scenario.toUpperCase()}`, `Updated sensor profile.`, 'info')
   }
 
   // Manual sensor tweaking
@@ -282,7 +540,6 @@ export const App: React.FC = () => {
 
     setMessages((prev) => [...prev, userMsg])
 
-    // Generate plant response based on live state
     setTimeout(() => {
       const replyText = generatePlantResponse(
         text,
@@ -310,10 +567,18 @@ export const App: React.FC = () => {
       <Header
         plantName={profile.name}
         speciesDisplayName={profile.speciesDisplayName}
-        dataSource={sensorData.source}
+        dataSource={isSimulationActive ? 'simulated' : isFirebaseConnected ? 'firebase' : 'esp32'}
         currentScenario={currentScenario}
         isAutoFluctuating={isAutoFluctuating}
+        isSimulationActive={isSimulationActive}
+        onToggleSimulation={handleToggleSimulation}
         onOpenSimulationModal={() => setIsSimModalOpen(true)}
+        isEsp32Connected={isEsp32Connected}
+        isConnectingSerial={isConnectingSerial}
+        onConnectEsp32={handleConnectEsp32}
+        onDisconnectEsp32={handleDisconnectEsp32}
+        isFirebaseConfigured={firebaseCloudService.isConfigured()}
+        isFirebaseConnected={isFirebaseConnected}
       />
 
       {/* Navigation Bar (Desktop & Mobile) */}
@@ -362,18 +627,42 @@ export const App: React.FC = () => {
             sensorData={sensorData}
             profile={profile}
             pumpState={pumpState}
-            onToggleAutoWatering={() =>
-              setProfile((p) => {
-                const next = !p.autoWatering
-                addEvent('mode_change', 'Auto-Watering Toggled', `Switched to ${next ? 'Automatic' : 'Manual'} mode`, 'info')
-                return { ...p, autoWatering: next }
-              })
-            }
+            isEsp32Connected={isEsp32Connected}
+            isFirebaseConnected={isFirebaseConnected}
+            esp32Telemetry={esp32Telemetry}
+            bypassTank={bypassTank}
+            onToggleAutoWatering={() => {
+              const next = !profile.autoWatering
+              setProfile((p) => ({ ...p, autoWatering: next }))
+              if (isEsp32Connected) {
+                esp32SerialService.setAutoWatering(next)
+              }
+              if (isFirebaseConnected) {
+                firebaseCloudService.setAutoWatering(next)
+              }
+              addEvent('mode_change', 'Auto-Watering Toggled', `Switched to ${next ? 'Automatic' : 'Manual'} mode`, 'info')
+            }}
             onTriggerManualWater={(dur) => triggerWateringCycle(dur, 'Manual user command')}
             onEmergencyStop={handleEmergencyStop}
-            onUpdateWateringThreshold={(th) =>
+            onUpdateWateringThreshold={(th) => {
               setProfile((p) => ({ ...p, wateringThreshold: th }))
-            }
+              if (isEsp32Connected) {
+                esp32SerialService.setThreshold(th)
+              }
+              if (isFirebaseConnected) {
+                firebaseCloudService.setThreshold(th)
+              }
+            }}
+            onToggleBypassTank={() => {
+              const next = !bypassTank
+              setBypassTank(next)
+              if (isEsp32Connected) {
+                esp32SerialService.setBypassTank(next)
+              }
+              if (isFirebaseConnected) {
+                firebaseCloudService.setBypassTank(next)
+              }
+            }}
           />
         )}
 
@@ -390,6 +679,15 @@ export const App: React.FC = () => {
             currentProfile={profile}
             onSaveProfile={(updated) => {
               setProfile(updated)
+              if (isEsp32Connected) {
+                esp32SerialService.setThreshold(updated.wateringThreshold)
+                esp32SerialService.setAutoWatering(updated.autoWatering)
+              }
+              if (isFirebaseConnected) {
+                firebaseCloudService.syncProfile(updated)
+                firebaseCloudService.setThreshold(updated.wateringThreshold)
+                firebaseCloudService.setAutoWatering(updated.autoWatering)
+              }
               addEvent('mode_change', 'Plant Profile Updated', `Configured targets for ${updated.name} (${updated.speciesDisplayName})`, 'info')
             }}
           />
