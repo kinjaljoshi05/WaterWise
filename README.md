@@ -15,7 +15,7 @@
 7. [Digital Companion Emotional Engine](#-digital-companion-emotional-engine)
 8. [Multi-Tier Safety & Irrigation Architecture](#-multi-tier-safety--irrigation-architecture)
 9. [College Project Demonstration & Simulation Guide](#-college-project-demonstration--simulation-guide)
-10. [AWS IoT Core Cloud Architecture (Roadmap)](#-aws-iot-core-cloud-architecture-roadmap)
+10. [Firebase Cloud IoT Architecture & Secrets Setup](#-firebase-cloud-iot-architecture--secrets-setup)
 11. [Troubleshooting & Diagnostics Guide](#-troubleshooting--diagnostics-guide)
 
 ---
@@ -257,32 +257,44 @@ When demonstrating this project to professors, evaluators, or classmates without
 
 ---
 
-## ☁️ AWS IoT Core Cloud Architecture (Roadmap)
+## ☁️ Firebase Cloud IoT Architecture & Secrets Setup
 
-When transitioning to full cloud connectivity:
+WaterWise 2.0 uses **Firebase Realtime Database** as a live cloud computing and IoT backend. This provides seamless, bidirectional communication between the ESP32 and the React PWA across the internet without running dedicated servers.
 
 ```text
-ESP32 (MQTT Client over TLS 1.2)
-   │
-   ▼
-AWS IoT Core (Broker)
-   │
-   ├── Topic: plantbuddy/plant-001/telemetry  (Publishes sensor readings every 5s)
-   ├── Topic: plantbuddy/plant-001/status     (Publishes device online/offline LWT)
-   ├── Topic: plantbuddy/plant-001/commands   (Subscribes to remote pump triggers)
-   └── Topic: plantbuddy/plant-001/events     (Publishes alerts and threshold breaches)
-   │
-   ▼
-AWS IoT Topic Rule
-   │
-   ├──▶ AWS Lambda (Processes health algorithms and validates command authorization)
-   │       │
-   │       ▼
-   ├──▶ Amazon DynamoDB (Stores historical telemetry and watering audit records)
-   │
-   ▼
-Amazon API Gateway / WebSockets ──▶ React Plant Buddy PWA
+[ ESP32 Hardware ] ──(Wi-Fi / HTTPS)──▶ [ Firebase Realtime Database ] ◀──(WebSockets)──▶ [ React PWA Dashboard ]
+   • Capacitive Soil (GPIO 34)            • /waterwise/telemetry                                • Live Emotion Avatar
+   • DHT11 Temp/Hum (GPIO 4)              • /waterwise/commands                                 • Mobile Remote Watering
+   • LDR Light (GPIO 35)                  • /waterwise/history                                  • Rolling Telemetry Charts
+   • HW-038 Tank Level (GPIO 32)          • /waterwise/events                                   • Cloud Audit Trail
 ```
+
+### 1. Frontend Web App Secrets (`frontend/.env`)
+Copy `frontend/.env.example` to `frontend/.env` and paste your credentials from the **Firebase Console** (*Project Settings > General > Your apps > Web app*):
+
+```env
+VITE_FIREBASE_API_KEY=AIzaSy...
+VITE_FIREBASE_AUTH_DOMAIN=your-project.firebaseapp.com
+VITE_FIREBASE_DATABASE_URL=https://your-project-default-rtdb.firebaseio.com
+VITE_FIREBASE_PROJECT_ID=your-project
+VITE_FIREBASE_STORAGE_BUCKET=your-project.firebasestorage.app
+VITE_FIREBASE_MESSAGING_SENDER_ID=1234567890
+VITE_FIREBASE_APP_ID=1:1234567890:web:...
+```
+
+### 2. ESP32 Microcontroller Secrets (`include/secrets.h`)
+Copy `include/secrets.h.template` to `include/secrets.h` and configure Wi-Fi and Firebase keys:
+
+```cpp
+#pragma once
+#define WIFI_SSID           "Your_WiFi_Name"
+#define WIFI_PASSWORD       "Your_WiFi_Password"
+#define FIREBASE_HOST       "your-project-default-rtdb.firebaseio.com" // without https://
+#define FIREBASE_AUTH       "your_firebase_api_key_or_database_secret"
+```
+
+> [!NOTE]
+> Both `frontend/.env` and `include/secrets.h` are gitignored to ensure security. If either is missing, the application automatically falls back to offline USB Serial (115200 baud) or interactive Simulation mode without any crashes.
 
 ---
 
