@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <Firebase_ESP_Client.h>
+#include <Preferences.h>
 
 // RTDB helpers from mobizt library
 #include <addons/RTDBHelper.h>
@@ -88,18 +89,31 @@ bool bypassTankProtection = false;      // SAFETY DEFAULT: false — auto-wateri
 unsigned long pumpRunDurationMs = 5000; // 5 seconds max pump run time per cycle
 const unsigned long WATERING_COOLDOWN_MS = 20000; // 20s cooldown between auto-watering cycles
 const unsigned long WIFI_RETRY_INTERVAL_MS = 30000;
+// ponytail: fixed cap; if soil is still dry after this many back-to-back auto cycles the
+// sensor or plumbing is suspect, so auto-watering locks out until moisture recovers or AUTO is re-sent.
+const uint8_t MAX_AUTO_CYCLES_WITHOUT_RECOVERY = 3;
 
 // ---------- STATE VARIABLES ----------
 bool pumpRunning = false;
 bool manualPumpActive = false;
 bool forceManualRun = false;
 bool hasWateredOnce = false;
-unsigned long pumpEndTime = 0;
+unsigned long pumpStartTime = 0;        // millis() when the pump turned on (rollover-safe timing)
+uint8_t autoCyclesWithoutRecovery = 0;
+bool autoLockout = false;
+double lastCloudCommandTs = -1;         // last Firebase command timestamp handled (prevents replay)
+bool cloudCommandsArmed = false;        // first fetch after boot only acks stale PUMP_ON commands
+Preferences prefs;                      // NVS storage so auto/threshold survive resets
 unsigned long lastWateringTime = 0;
 unsigned long lastTelemetryTime = 0;
 unsigned long lastDhtReadTime = 0;
 unsigned long lastFirebaseSyncTime = 0;
 unsigned long lastWifiRetryTime = 0;
+
+// Latest averaged readings from loop(); telemetry reuses them instead of re-sampling
+int lastSoilRaw = 0;
+int lastWaterRaw = 0;
+int lastLightRaw = 0;
 
 float lastValidTemp = -1.0;
 float lastValidHum = -1.0;
@@ -119,6 +133,8 @@ void applyRelayPin(bool on);
 void handleIncomingSerial();
 void executeCommand(const JsonDocument& doc);
 void setPump(bool on, bool isManual = false, bool forceRun = false);
+void stopPump(bool reachedTarget = false);
+bool pumpTimeUp();
 void sendTelemetry();
 void updateLeds(int soilPercent);
 void initWiFiAndFirebase();
@@ -153,6 +169,12 @@ void setup() {
   forceManualRun = false;
 
   Serial.begin(115200);
+  Serial.setTimeout(50); // readStringUntil must not stall the pump safety timer (default is 1000ms)
+
+  // Restore user settings so a reset/brownout doesn't silently re-enable auto-watering
+  prefs.begin("waterwise", false);
+  autoWateringEnabled = prefs.getBool("auto", autoWateringEnabled);
+  soilThreshold = prefs.getInt("thresh", soilThreshold);
 
   // Configure output pins
   pinMode(BUZZER_PIN, OUTPUT);
@@ -177,6 +199,11 @@ void setup() {
   digitalWrite(GREEN_LED_PIN, LOW);
   digitalWrite(BUILTIN_LED_PIN, LOW);
 
+  // Prime readings so telemetry sent before the first loop() isn't all zeros
+  lastSoilRaw = readAnalogAveraged(SOIL_PIN);
+  lastWaterRaw = readAnalogAveraged(WATER_PIN);
+  lastLightRaw = readAnalogAveraged(LDR_PIN);
+
   Serial.println("{\"status\":\"BOOT_COMPLETE\",\"version\":\"WaterWise-2.0-Cloud\",\"pump\":false}");
 
   // Connect to Wi-Fi and initialize Firebase Cloud Backend
@@ -199,6 +226,9 @@ void loop() {
   int soilRaw = readAnalogAveraged(SOIL_PIN);
   int waterRaw = readAnalogAveraged(WATER_PIN);
   int lightRaw = readAnalogAveraged(LDR_PIN);
+  lastSoilRaw = soilRaw;
+  lastWaterRaw = waterRaw;
+  lastLightRaw = lightRaw;
 
   // Compute normalized percentages using calibrated physical models
   int soilPercent = calculateSoilMoisture(soilRaw);
@@ -217,31 +247,30 @@ void loop() {
   bool tankHasWater = (tankSensorDetectsWater && (tankPercent >= 15)) || bypassTankProtection;
   bool cooldownActive = hasWateredOnce && (now - lastWateringTime < WATERING_COOLDOWN_MS);
 
-  if (autoWateringEnabled && !pumpRunning && soilNeedsWater && tankHasWater && !cooldownActive) {
+  // Moisture recovered: clear the consecutive-cycle counter and any lockout
+  if (soilPercent >= soilThreshold) {
+    autoCyclesWithoutRecovery = 0;
+    autoLockout = false;
+  }
+
+  if (autoWateringEnabled && !autoLockout && !pumpRunning && soilNeedsWater && tankHasWater && !cooldownActive) {
     pumpRunDurationMs = 5000;
     setPump(true, false, false);
-    pumpEndTime = now + pumpRunDurationMs;
   }
 
   // 5a. Auto-watering STOP IMMEDIATELY when soil moisture reaches threshold!
   if (pumpRunning && !manualPumpActive && (soilPercent >= soilThreshold)) {
-    setPump(false, false, false);
-    lastWateringTime = now;
-    hasWateredOnce = true;
+    stopPump(true);
   }
 
   // 5b. Hard Safety Timer Shutdown (for both auto and manual cycles)
-  if (pumpRunning && (now >= pumpEndTime)) {
-    setPump(false, false, false);
-    lastWateringTime = now;
-    hasWateredOnce = true;
+  if (pumpRunning && pumpTimeUp()) {
+    stopPump();
   }
 
   // 5c. Hard Dry-Run Safety (when not forced manually and not bypassed)
   if (pumpRunning && !forceManualRun && !tankSensorDetectsWater && !bypassTankProtection) {
-    setPump(false, false, false);
-    lastWateringTime = now;
-    hasWateredOnce = true;
+    stopPump();
   }
 
   // 6. Update Purposeful LED Status
@@ -271,6 +300,10 @@ void loop() {
   if (now - lastFirebaseSyncTime >= 1000) {
     lastFirebaseSyncTime = now;
     syncFirebaseCloud(soilPercent, soilRaw, lightRaw, tankPercent, waterRaw);
+    // Cloud HTTPS calls can block for seconds; re-check the hard timer right after
+    if (pumpRunning && pumpTimeUp()) {
+      stopPump();
+    }
   }
 
   delay(10);
@@ -285,6 +318,7 @@ void setPump(bool on, bool isManual, bool forceRun) {
   forceManualRun = on ? forceRun : false;
 
   if (on) {
+    pumpStartTime = millis();
     applyRelayPin(true);
     digitalWrite(BUILTIN_LED_PIN, HIGH);
     digitalWrite(BUZZER_PIN, HIGH);
@@ -296,6 +330,29 @@ void setPump(bool on, bool isManual, bool forceRun) {
     digitalWrite(BUZZER_PIN, HIGH);
     delay(20);
     digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+bool pumpTimeUp() {
+  return millis() - pumpStartTime >= pumpRunDurationMs; // unsigned math survives millis() rollover
+}
+
+int pumpRemainingSeconds() {
+  if (!pumpRunning || pumpTimeUp()) return 0;
+  return (int)((pumpRunDurationMs - (millis() - pumpStartTime)) / 1000) + 1;
+}
+
+// Turns the pump off and starts the cooldown. Auto cycles that end without reaching
+// the moisture target are counted so a dead sensor can't water forever.
+void stopPump(bool reachedTarget) {
+  bool wasAutoRun = pumpRunning && !manualPumpActive;
+  setPump(false, false, false);
+  lastWateringTime = millis();
+  hasWateredOnce = true;
+
+  if (wasAutoRun && !reachedTarget && ++autoCyclesWithoutRecovery >= MAX_AUTO_CYCLES_WITHOUT_RECOVERY) {
+    autoLockout = true;
+    Serial.println("{\"status\":\"AUTO_LOCKOUT\",\"msg\":\"Soil still dry after repeated auto cycles. Check probe and pump tubing, then re-send AUTO.\"}");
   }
 }
 
@@ -320,18 +377,15 @@ void updateLeds(int soilPercent) {
 // TELEMETRY OUTPUT (JSON over Serial)
 // =====================================================
 void sendTelemetry() {
-  int soilRaw = readAnalogAveraged(SOIL_PIN);
-  int lightRaw = readAnalogAveraged(LDR_PIN);
-  int waterRaw = readAnalogAveraged(WATER_PIN);
+  int soilRaw = lastSoilRaw;
+  int lightRaw = lastLightRaw;
+  int waterRaw = lastWaterRaw;
 
   int soilPercent = calculateSoilMoisture(soilRaw);
   int tankPercent = calculateWaterLevel(waterRaw);
 
   unsigned long now = millis();
-  int remainingSeconds = 0;
-  if (pumpRunning && pumpEndTime > now) {
-    remainingSeconds = (int)((pumpEndTime - now) / 1000) + 1;
-  }
+  int remainingSeconds = pumpRemainingSeconds();
 
   int cooldownRemaining = 0;
   if (!pumpRunning && hasWateredOnce && (now - lastWateringTime < WATERING_COOLDOWN_MS)) {
@@ -355,6 +409,7 @@ void sendTelemetry() {
   doc["rem_time"]   = remainingSeconds;
   doc["cooldown"]   = cooldownRemaining;
   doc["bypass_tank"]= bypassTankProtection;
+  doc["auto_lock"]  = autoLockout;
   doc["cloud"]      = firebaseReady && (WiFi.status() == WL_CONNECTED);
 
   serializeJson(doc, Serial);
@@ -378,38 +433,66 @@ void handleIncomingSerial() {
   }
 }
 
+void applyAutoWatering(bool enabled) {
+  autoWateringEnabled = enabled;
+  prefs.putBool("auto", autoWateringEnabled);
+  autoLockout = false;
+  autoCyclesWithoutRecovery = 0;
+  // Turning auto OFF must stop an auto cycle that is already running
+  if (!enabled && pumpRunning && !manualPumpActive) {
+    stopPump(true);
+  }
+}
+
+void applyThreshold(int value) {
+  soilThreshold = constrain(value, 5, 80);
+  prefs.putInt("thresh", soilThreshold);
+}
+
 void executeCommand(const JsonDocument& doc) {
   const char* cmd = doc["cmd"] | "";
 
   if (strcmp(cmd, "PUMP_ON") == 0) {
-    int waterRawNow = readAnalogAveraged(WATER_PIN);
-    bool force = doc["force"] | false;
-    bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection || force;
-    if (tankOk) {
-      int duration = doc["duration"] | 5;
-      duration = constrain(duration, 1, 15);
-      pumpRunDurationMs = duration * 1000UL;
-      setPump(true, true, force);
-      pumpEndTime = millis() + pumpRunDurationMs;
+    // Never extend a run that's already going: repeated PUMP_ON used to reset the timer forever
+    if (!pumpRunning) {
+      int waterRawNow = readAnalogAveraged(WATER_PIN);
+      bool force = doc["force"] | false;
+      bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection || force;
+      if (tankOk) {
+        int duration = doc["duration"] | 5;
+        duration = constrain(duration, 1, 15);
+        pumpRunDurationMs = duration * 1000UL;
+        setPump(true, true, force);
+      } else {
+        Serial.println("{\"status\":\"PUMP_BLOCKED\",\"reason\":\"tank_empty\",\"msg\":\"Tank sensor reads dry. Refill tank or enable Bypass.\"}");
+      }
     }
     sendTelemetry();
   }
   else if (strcmp(cmd, "PUMP_OFF") == 0) {
-    setPump(false, false, false);
-    lastWateringTime = millis();
-    hasWateredOnce = true;
+    if (pumpRunning) {
+      stopPump(true); // user stop: don't count toward auto lockout
+    }
     sendTelemetry();
   }
   else if (strcmp(cmd, "AUTO") == 0) {
     if (!doc["enabled"].isNull()) {
-      autoWateringEnabled = doc["enabled"].as<bool>();
+      applyAutoWatering(doc["enabled"].as<bool>());
     }
     sendTelemetry();
   }
   else if (strcmp(cmd, "THRESHOLD") == 0) {
     if (!doc["value"].isNull()) {
-      soilThreshold = constrain(doc["value"].as<int>(), 5, 80);
+      applyThreshold(doc["value"].as<int>());
     }
+    sendTelemetry();
+  }
+  // One command carrying several settings. The cloud channel holds a single command slot,
+  // so sending AUTO + THRESHOLD back-to-back over Firebase used to lose the first one.
+  else if (strcmp(cmd, "SETTINGS") == 0) {
+    if (!doc["auto"].isNull())        applyAutoWatering(doc["auto"].as<bool>());
+    if (!doc["threshold"].isNull())   applyThreshold(doc["threshold"].as<int>());
+    if (!doc["bypass_tank"].isNull()) bypassTankProtection = doc["bypass_tank"].as<bool>();
     sendTelemetry();
   }
   else if (strcmp(cmd, "BYPASS_TANK") == 0) {
@@ -476,67 +559,35 @@ void syncFirebaseCloud(int soilPercent, int soilRaw, int lightRaw, int tankPerce
   }
 
   unsigned long now = millis();
-  int remainingSeconds = 0;
-  if (pumpRunning && pumpEndTime > now) {
-    remainingSeconds = (int)((pumpEndTime - now) / 1000) + 1;
-  }
+  int remainingSeconds = pumpRemainingSeconds();
 
   int cooldownRemaining = 0;
   if (!pumpRunning && hasWateredOnce && (now - lastWateringTime < WATERING_COOLDOWN_MS)) {
     cooldownRemaining = (int)((WATERING_COOLDOWN_MS - (now - lastWateringTime)) / 1000);
   }
 
-  // 1. Check for Remote Commands from Cloud
+  // 1. Check for Remote Commands from Cloud (same handler as USB serial commands)
   if (Firebase.RTDB.getJSON(&fbdo, "/waterwise/commands")) {
-    if (fbdo.dataType() == "json") {
-      FirebaseJson &json = fbdo.jsonObject();
-      FirebaseJsonData jsonData;
-
-      json.get(jsonData, "ack");
-      bool isAcked = jsonData.success ? jsonData.boolValue : true;
-
+    JsonDocument cmdDoc;
+    if (fbdo.dataType() == "json" && !deserializeJson(cmdDoc, fbdo.jsonString())) {
+      bool isAcked = cmdDoc["ack"] | true;
       if (!isAcked) {
-        json.get(jsonData, "cmd");
-        String cmd = jsonData.stringValue;
+        // Ack first. Even if this write fails (rules/network), the timestamp check below
+        // stops the same command re-running every second, which used to keep the pump on.
+        Firebase.RTDB.setBool(&fbdo, "/waterwise/commands/ack", true);
 
-        if (cmd == "PUMP_ON") {
-          int waterRawNow = readAnalogAveraged(WATER_PIN);
-          json.get(jsonData, "force");
-          bool force = jsonData.success ? jsonData.boolValue : true;
-          bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection || force;
-          if (tankOk) {
-            json.get(jsonData, "duration");
-            int duration = jsonData.intValue;
-            if (duration <= 0) duration = 5;
-            duration = constrain(duration, 1, 15);
-            pumpRunDurationMs = duration * 1000UL;
-            setPump(true, true, force);
-            pumpEndTime = millis() + pumpRunDurationMs;
+        double ts = cmdDoc["timestamp"] | 0.0;
+        if (ts != lastCloudCommandTs) {
+          lastCloudCommandTs = ts;
+          // A PUMP_ON left pending from before a reboot is stale: ack it, don't run it
+          bool stalePumpOn = !cloudCommandsArmed && strcmp(cmdDoc["cmd"] | "", "PUMP_ON") == 0;
+          if (!stalePumpOn) {
+            executeCommand(cmdDoc);
           }
         }
-        else if (cmd == "PUMP_OFF") {
-          setPump(false, false, false);
-          lastWateringTime = millis();
-          hasWateredOnce = true;
-        }
-        else if (cmd == "AUTO") {
-          json.get(jsonData, "enabled");
-          autoWateringEnabled = jsonData.boolValue;
-        }
-        else if (cmd == "THRESHOLD") {
-          json.get(jsonData, "value");
-          soilThreshold = constrain(jsonData.intValue, 5, 80);
-        }
-        else if (cmd == "BYPASS_TANK") {
-          json.get(jsonData, "value");
-          bypassTankProtection = jsonData.boolValue;
-        }
-
-        // Mark command as acknowledged in Firebase
-        Firebase.RTDB.setBool(&fbdo, "/waterwise/commands/ack", true);
-        sendTelemetry();
       }
     }
+    cloudCommandsArmed = true;
   } else {
     Serial.print("{\"status\":\"FIREBASE_CMD_ERR\",\"msg\":\"");
     Serial.print(fbdo.errorReason());
@@ -561,7 +612,10 @@ void syncFirebaseCloud(int soilPercent, int soilRaw, int lightRaw, int tankPerce
   telemetryJson.set("rem_time", remainingSeconds);
   telemetryJson.set("cooldown", cooldownRemaining);
   telemetryJson.set("bypass_tank", bypassTankProtection);
+  telemetryJson.set("auto_lock", autoLockout);
   telemetryJson.set("device_status", "online");
+  // Server timestamp lets the dashboard detect a dead/offline ESP32 instead of showing stale "pump ON"
+  telemetryJson.set("updatedAt/.sv", "timestamp");
 
   if (!Firebase.RTDB.updateNode(&fbdo, "/waterwise/telemetry", &telemetryJson)) {
     Serial.print("{\"status\":\"FIREBASE_TEL_ERR\",\"msg\":\"");

@@ -7,8 +7,6 @@ import { PLANT_PROFILES } from '../data/plantProfiles'
 import {
   Save,
   RotateCcw,
-  Sparkles,
-  Info,
   CheckCircle,
   Sliders,
   Sprout,

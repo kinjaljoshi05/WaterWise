@@ -35,26 +35,13 @@ export function generatePlantResponse(
   }
 
   // 2. Temperature queries (DHT11 disabled)
-  if (
-    q.includes('temp') ||
-    q.includes('temperature') ||
-    q.includes('hot') ||
-    q.includes('cold') ||
-    q.includes('warm') ||
-    q.includes('chilly')
-  ) {
+  // Whole words: includes('hot') used to catch "photo"/"photosynthesis"
+  if (q.includes('temp') || /\b(hot|cold|warm|chilly|heat)\b/.test(q)) {
     return `Temperature & humidity monitoring (DHT11) is currently disabled. My active sensors are Soil Moisture (${sensor.soilMoisture}%), Light (${sensor.light}), and Water Tank (${sensor.waterLevel}%).`
   }
 
   // 3. Light / Sunlight queries
-  if (
-    q.includes('light') ||
-    q.includes('sun') ||
-    q.includes('sunlight') ||
-    q.includes('dark') ||
-    q.includes('bright') ||
-    q.includes('window')
-  ) {
+  if (q.includes('light') || q.includes('bright') || /\b(sun|sunny|dark|dim|window)\b/.test(q)) {
     if (sensor.light < profile.preferredLight.min) {
       return `It feels quite dim here! My light sensor reading is ${sensor.light} (target: ${profile.preferredLight.min}–${profile.preferredLight.max}). Could you move me closer to bright indirect daylight? ⛅`
     }
@@ -98,14 +85,8 @@ export function generatePlantResponse(
     return `Hello! My name is ${profile.name}. I'm currently feeling ${health.emotion.toUpperCase()}! Overall health index is ${health.score}/100. Soil: ${sensor.soilMoisture}%, Light: ${sensor.light}, Tank: ${sensor.waterLevel}%.`
   }
 
-  // 6. Greetings
-  if (
-    q.includes('hello') ||
-    q.includes('hi') ||
-    q.includes('hey') ||
-    q.includes('good morning') ||
-    q.includes('good afternoon')
-  ) {
+  // 6. Greetings (whole words only: plain includes('hi') matched "this", "which", "nothing")
+  if (/\b(hello|hi|hey|hiya|namaste)\b/.test(q) || q.includes('good morning') || q.includes('good afternoon')) {
     return `Hey there, plant parent! 🌱 ${profile.name} here. I'm soaking in the room and monitoring my soil. How can I help you today?`
   }
 

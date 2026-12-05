@@ -30,6 +30,9 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 }
 
+// ESP32 writes telemetry every ~1s; older than this means the device is offline
+export const TELEMETRY_STALE_MS = 15000
+
 type TelemetryListener = (telemetry: Esp32Telemetry) => void
 type CloudStatusListener = (connected: boolean, error?: string) => void
 type HistoryListener = (history: HistoryPoint[]) => void
@@ -48,6 +51,7 @@ class FirebaseCloudService {
   private profileListeners: Set<ProfileListener> = new Set()
   private unsubs: Unsubscribe[] = []
   private lastHistoryLoggedMs: number = 0
+  private serverTimeOffsetMs: number = 0
 
   constructor() {
     this.initFirebase()
@@ -106,12 +110,26 @@ class FirebaseCloudService {
       )
     )
 
+    // Local clock vs Firebase server clock, used to judge telemetry age
+    this.unsubs.push(
+      onValue(ref(this.db, '.info/serverTimeOffset'), (snapshot) => {
+        this.serverTimeOffsetMs = Number(snapshot.val() ?? 0)
+      })
+    )
+
     // 2. Real-time telemetry subscription from ESP32
     const telemetryRef = ref(this.db, 'waterwise/telemetry')
     this.unsubs.push(
       onValue(telemetryRef, (snapshot) => {
         const val = snapshot.val()
         if (val) {
+          // The last snapshot stays in the DB after the ESP32 goes offline. Ignore it when old,
+          // otherwise the dashboard shows a frozen "pump ON" forever.
+          const updatedAt = Number(val.updatedAt ?? 0)
+          if (updatedAt > 0) {
+            const ageMs = Date.now() + this.serverTimeOffsetMs - updatedAt
+            if (ageMs > TELEMETRY_STALE_MS) return
+          }
           const telemetry: Esp32Telemetry = {
             soil: Number(val.soil ?? 0),
             soil_raw: Number(val.soil_raw ?? 0),
@@ -129,6 +147,8 @@ class FirebaseCloudService {
             rem_time: Number(val.rem_time ?? 0),
             cooldown: Number(val.cooldown ?? 0),
             bypass_tank: Boolean(val.bypass_tank),
+            auto_lock: Boolean(val.auto_lock),
+            updatedAt: updatedAt || undefined,
           }
           this.telemetryListeners.forEach((l) => l(telemetry))
         }
@@ -219,7 +239,7 @@ class FirebaseCloudService {
   // CLOUD COMMANDS (Browser/Mobile -> ESP32)
   // ==========================================
 
-  public async startWatering(durationSeconds: number = 5, force: boolean = true): Promise<void> {
+  public async startWatering(durationSeconds: number = 5, force: boolean = false): Promise<void> {
     if (!this.db) return
     const commandRef = ref(this.db, 'waterwise/commands')
     await set(commandRef, {
@@ -258,6 +278,18 @@ class FirebaseCloudService {
     await set(commandRef, {
       cmd: 'THRESHOLD',
       value: threshold,
+      ack: false,
+      timestamp: Date.now(),
+    })
+  }
+
+  // The ESP32 polls a single command slot, so related settings go in ONE write.
+  // Two back-to-back set() calls would overwrite each other before the device reads them.
+  public async sendSettings(settings: { auto?: boolean; threshold?: number }): Promise<void> {
+    if (!this.db) return
+    await set(ref(this.db, 'waterwise/commands'), {
+      cmd: 'SETTINGS',
+      ...settings,
       ack: false,
       timestamp: Date.now(),
     })

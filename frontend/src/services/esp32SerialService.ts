@@ -20,6 +20,9 @@ export interface Esp32Telemetry {
   rem_time: number       // Remaining watering seconds
   cooldown: number       // Remaining cooldown seconds
   bypass_tank: boolean   // Low tank lockout bypass
+  auto_lock?: boolean    // Auto-watering locked out after repeated cycles without moisture recovery
+  cloud?: boolean        // ESP32 is publishing to Firebase itself (serial only)
+  updatedAt?: number     // Server timestamp of last cloud write (Firebase only)
 }
 
 type TelemetryListener = (telemetry: Esp32Telemetry) => void
@@ -30,6 +33,7 @@ class Esp32SerialService {
   private reader: any = null
   private writer: any = null
   private isReading = false
+  private readLoopDone: Promise<void> | null = null
   private telemetryListeners: Set<TelemetryListener> = new Set()
   private connectionListeners: Set<ConnectionListener> = new Set()
   private _isConnected = false
@@ -64,6 +68,8 @@ class Esp32SerialService {
       )
     }
 
+    if (this._isConnected) return
+
     try {
       // Prompt user to select ESP32 USB port
       const serial = (navigator as any).serial
@@ -73,14 +79,36 @@ class Esp32SerialService {
       this.writer = this.port.writable.getWriter()
       this.notifyConnection(true)
 
-      // Start reading loop in background
-      this.readLoop()
+      // Start reading loop in background; disconnect() awaits it before closing the port
+      this.readLoopDone = this.readLoop()
 
       // Request immediate status
       await this.sendCommand({ cmd: 'STATUS' })
     } catch (err: any) {
+      await this.releasePort()
       this.notifyConnection(false, err?.message || 'Connection failed')
       throw err
+    }
+  }
+
+  // Release writer and close the port. Safe to call more than once.
+  private async releasePort(): Promise<void> {
+    try {
+      if (this.writer) {
+        this.writer.releaseLock()
+        this.writer = null
+      }
+    } catch {
+      this.writer = null
+    }
+    try {
+      if (this.port) {
+        await this.port.close()
+      }
+    } catch {
+      // Port already closed or unplugged
+    } finally {
+      this.port = null
     }
   }
 
@@ -127,8 +155,14 @@ class Esp32SerialService {
     } catch (error: any) {
       console.warn('Serial read loop ended:', error)
     } finally {
+      const unexpected = this.isReading // false when disconnect() asked us to stop
       this.isReading = false
-      this.notifyConnection(false)
+      this.reader = null
+      if (unexpected) {
+        // Cable unplugged / device reset: free the port so "Connect" works again
+        await this.releasePort()
+        this.notifyConnection(false, 'ESP32 USB link lost (cable unplugged or board reset).')
+      }
     }
   }
 
@@ -163,24 +197,24 @@ class Esp32SerialService {
     await this.sendCommand({ cmd: 'BYPASS_TANK', value })
   }
 
+  public async sendSettings(settings: { auto?: boolean; threshold?: number }): Promise<void> {
+    await this.sendCommand({ cmd: 'SETTINGS', ...settings })
+  }
+
   public async disconnect(): Promise<void> {
+    if (!this.port) return
     this.isReading = false
     try {
       if (this.reader) {
         await this.reader.cancel()
-        this.reader = null
       }
-      if (this.writer) {
-        await this.writer.close()
-        this.writer = null
-      }
-      if (this.port) {
-        await this.port.close()
-        this.port = null
-      }
+      // The read loop must release its lock and finish piping before the port can close
+      await this.readLoopDone
     } catch (err) {
       console.error('Error during disconnect:', err)
     } finally {
+      this.readLoopDone = null
+      await this.releasePort()
       this.notifyConnection(false)
     }
   }

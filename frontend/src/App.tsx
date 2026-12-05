@@ -11,7 +11,7 @@ import { DEFAULT_PROFILE } from './data/plantProfiles'
 import { assessPlantHealth } from './services/plantHealthEngine'
 import { generatePlantResponse } from './services/chatEngine'
 import { esp32SerialService, Esp32Telemetry } from './services/esp32SerialService'
-import { firebaseCloudService } from './services/firebaseService'
+import { firebaseCloudService, TELEMETRY_STALE_MS } from './services/firebaseService'
 
 import { Header } from './components/Header'
 import { Navigation, NavTab } from './components/Navigation'
@@ -68,11 +68,11 @@ export const App: React.FC = () => {
   })
 
   // Chat Messenger State
-  const [messages, setMessages] = useState<ChatMessage[]>([
+  const [messages, setMessages] = useState<ChatMessage[]>(() => [
     {
       id: 'welcome-1',
       sender: 'plant',
-      text: `Hello! I'm ${profile.name}, your live IoT plant companion 🌱. Ask me anything about my real-time soil moisture, light, or water reservoir!`,
+      text: `Hello! I'm ${DEFAULT_PROFILE.name}, your live IoT plant companion 🌱. Ask me anything about my real-time soil moisture, light, or water reservoir!`,
       timestamp: new Date().toISOString(),
       emotion: 'happy',
     },
@@ -80,6 +80,13 @@ export const App: React.FC = () => {
 
   const profileRef = useRef(profile)
   const isEsp32ConnectedRef = useRef(isEsp32Connected)
+  // Local time of the last live telemetry packet (0 = none / offline)
+  const lastTelemetryAtRef = useRef(0)
+  // After the user changes auto/threshold, don't let in-flight device telemetry revert the UI
+  const settingsPendingUntilRef = useRef(0)
+  const markSettingsPending = () => {
+    settingsPendingUntilRef.current = Date.now() + 3000
+  }
 
   useEffect(() => {
     profileRef.current = profile
@@ -113,7 +120,21 @@ export const App: React.FC = () => {
 
   // Apply real telemetry from either Firebase Cloud or direct USB Serial
   const applyLiveTelemetry = (telemetry: Esp32Telemetry, source: 'firebase' | 'esp32') => {
+    lastTelemetryAtRef.current = Date.now()
     setHasLiveHardwareData(true)
+
+    // The ESP32 decides when the pump runs, so its auto/threshold settings are the truth.
+    // Without this the UI could say "auto OFF" while the board keeps auto-watering.
+    const current = profileRef.current
+    const deviceAuto = Boolean(telemetry.auto_w)
+    const deviceThreshold = Number(telemetry.threshold)
+    if (
+      Date.now() > settingsPendingUntilRef.current &&
+      Number.isFinite(deviceThreshold) &&
+      (current.autoWatering !== deviceAuto || current.wateringThreshold !== deviceThreshold)
+    ) {
+      setProfile((prev) => ({ ...prev, autoWatering: deviceAuto, wateringThreshold: deviceThreshold }))
+    }
     setEsp32Telemetry(telemetry)
     setBypassTank(Boolean(telemetry.bypass_tank))
 
@@ -146,7 +167,8 @@ export const App: React.FC = () => {
         status,
         isPumpRunning: isRunning,
         remainingTimeSeconds: remaining,
-        lastWateredTime: isRunning ? new Date().toISOString() : prev.lastWateredTime,
+        // Stamp the start of a run only, not every packet while it runs
+        lastWateredTime: isRunning && !prev.isPumpRunning ? new Date().toISOString() : prev.lastWateredTime,
         totalWateringsToday: completedWatering
           ? prev.totalWateringsToday + 1
           : prev.totalWateringsToday,
@@ -197,7 +219,15 @@ export const App: React.FC = () => {
 
     const unsubCloudProfile = firebaseCloudService.onProfile((cloudProfile) => {
       if (cloudProfile) {
-        setProfile(cloudProfile)
+        // Merge onto defaults so a partial/old profile in the DB can't crash the health engine
+        setProfile({
+          ...DEFAULT_PROFILE,
+          ...cloudProfile,
+          preferredMoisture: { ...DEFAULT_PROFILE.preferredMoisture, ...cloudProfile.preferredMoisture },
+          preferredTemp: { ...DEFAULT_PROFILE.preferredTemp, ...cloudProfile.preferredTemp },
+          preferredHumidity: { ...DEFAULT_PROFILE.preferredHumidity, ...cloudProfile.preferredHumidity },
+          preferredLight: { ...DEFAULT_PROFILE.preferredLight, ...cloudProfile.preferredLight },
+        })
       }
     })
 
@@ -245,6 +275,29 @@ export const App: React.FC = () => {
     }
   }, [])
 
+  // ==========================================================
+  // OFFLINE WATCHDOG: no telemetry for a while = device offline.
+  // Prevents a frozen "pump running" display when the ESP32 dies or loses Wi-Fi.
+  // ==========================================================
+  useEffect(() => {
+    const id = setInterval(() => {
+      const last = lastTelemetryAtRef.current
+      if (last === 0 || Date.now() - last < TELEMETRY_STALE_MS) return
+      lastTelemetryAtRef.current = 0
+      setHasLiveHardwareData(false)
+      setEsp32Telemetry(null)
+      setSensorData((prev) => ({ ...prev, source: 'offline' }))
+      setPumpState((prev) => ({ ...prev, status: 'idle', isPumpRunning: false, remainingTimeSeconds: 0 }))
+      addEvent(
+        'alert',
+        'ESP32 Offline',
+        `No telemetry for ${TELEMETRY_STALE_MS / 1000}s. Check board power and Wi-Fi/USB.`,
+        'warning'
+      )
+    }, 3000)
+    return () => clearInterval(id)
+  }, [])
+
   const handleConnectEsp32 = async () => {
     setIsConnectingSerial(true)
     try {
@@ -274,11 +327,12 @@ export const App: React.FC = () => {
       return
     }
 
+    // Send over ONE channel only (USB preferred) so the ESP32 never gets duplicate PUMP_ON.
+    // No force flag: the firmware's empty-tank lockout stays active; use the Bypass toggle deliberately.
     if (isEsp32Connected) {
-      await esp32SerialService.sendCommand({ cmd: 'PUMP_ON', duration: durationSeconds, force: true })
-    }
-    if (isFirebaseConnected) {
-      await firebaseCloudService.startWatering(durationSeconds, true)
+      await esp32SerialService.startWatering(durationSeconds)
+    } else {
+      await firebaseCloudService.startWatering(durationSeconds)
     }
 
     addEvent(
@@ -291,6 +345,10 @@ export const App: React.FC = () => {
 
   // Emergency Stop Kill Switch
   const handleEmergencyStop = async () => {
+    if (!isEsp32Connected && !isFirebaseConnected) {
+      addEvent('alert', 'Stop Not Sent', 'Neither ESP32 USB nor Firebase Cloud is connected.', 'critical')
+      return
+    }
     if (isEsp32Connected) {
       await esp32SerialService.stopWatering()
     }
@@ -399,6 +457,7 @@ export const App: React.FC = () => {
               const next = !profile.autoWatering
               const updated = { ...profile, autoWatering: next }
               setProfile(updated)
+              markSettingsPending()
               if (isEsp32Connected) {
                 esp32SerialService.setAutoWatering(next)
               }
@@ -418,6 +477,7 @@ export const App: React.FC = () => {
             onUpdateWateringThreshold={(th) => {
               const updated = { ...profile, wateringThreshold: th }
               setProfile(updated)
+              markSettingsPending()
               if (isEsp32Connected) {
                 esp32SerialService.setThreshold(th)
               }
@@ -453,14 +513,15 @@ export const App: React.FC = () => {
             currentProfile={profile}
             onSaveProfile={(updated) => {
               setProfile(updated)
+              markSettingsPending()
+              const settings = { auto: updated.autoWatering, threshold: updated.wateringThreshold }
               if (isEsp32Connected) {
-                esp32SerialService.setThreshold(updated.wateringThreshold)
-                esp32SerialService.setAutoWatering(updated.autoWatering)
+                esp32SerialService.sendSettings(settings)
               }
               if (isFirebaseConnected) {
                 firebaseCloudService.syncProfile(updated)
-                firebaseCloudService.setThreshold(updated.wateringThreshold)
-                firebaseCloudService.setAutoWatering(updated.autoWatering)
+                // One combined command: two separate writes would overwrite each other
+                firebaseCloudService.sendSettings(settings)
               }
               addEvent(
                 'mode_change',

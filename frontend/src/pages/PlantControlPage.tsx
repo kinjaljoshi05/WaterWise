@@ -8,11 +8,6 @@ import {
   CheckCircle2,
   StopCircle,
   Cpu,
-  Flame,
-  Sun,
-  Waves,
-  ToggleLeft,
-  ToggleRight,
 } from 'lucide-react'
 import { PlantProfile, PumpState, SensorData } from '../types/plant'
 import { Esp32Telemetry } from '../services/esp32SerialService'
@@ -47,6 +42,15 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
   onToggleBypassTank,
 }) => {
   const [selectedDuration, setSelectedDuration] = useState<number>(5)
+  // Slider value while dragging; the command is sent once on release, not on every pixel
+  const [draftThreshold, setDraftThreshold] = useState<number | null>(null)
+  const shownThreshold = draftThreshold ?? profile.wateringThreshold
+  const commitThreshold = () => {
+    if (draftThreshold !== null && draftThreshold !== profile.wateringThreshold) {
+      onUpdateWateringThreshold(draftThreshold)
+    }
+    setDraftThreshold(null)
+  }
   const isConnectedToHardware = isEsp32Connected || isFirebaseConnected
   const isTankLow = !bypassTank && sensorData.waterLevel < 20
   const isTankEmpty = !bypassTank && sensorData.waterLevel <= 0
@@ -196,8 +200,23 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             </h4>
             <p className="text-xs leading-relaxed">
               {bypassTank
-                ? 'Auto-watering respects tank protection, while Bypass is ON so you can still test Manual Start Watering (make sure the pump is submerged in water).'
-                : 'Auto-watering is safety-locked until water is detected in the reservoir. Manual Start Watering remains available for direct control, or toggle Bypass above.'}
+                ? 'Bypass is ON: the tank check is skipped for both auto and manual watering. Make sure the pump is submerged so it does not run dry.'
+                : 'Auto and manual watering are blocked while the tank sensor reads dry (protects the pump from running dry). Refill the tank, or toggle Bypass above to test.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Auto-watering lockout from firmware (soil stayed dry after repeated cycles) */}
+      {activeTelemetry?.auto_lock && (
+        <div className="p-4 rounded-3xl bg-rose-50 border-2 border-rose-200 text-rose-900 shadow-xs flex items-start gap-3">
+          <ShieldAlert className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h4 className="font-bold text-sm">AUTO-WATERING PAUSED BY SAFETY LOCK</h4>
+            <p className="text-xs leading-relaxed">
+              The soil stayed dry after 3 watering cycles in a row, so the ESP32 stopped auto-watering to prevent flooding.
+              Check that the probe is in the soil and the pump tube reaches the pot. It resumes when moisture rises,
+              or toggle Smart Auto-Watering off and on.
             </p>
           </div>
         </div>
@@ -332,14 +351,18 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
           <div>
             <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
               <span>Auto-trigger Moisture Threshold</span>
-              <span className="text-emerald-700 font-bold">{profile.wateringThreshold}%</span>
+              <span className="text-emerald-700 font-bold">{shownThreshold}%</span>
             </div>
             <input
               type="range"
               min="5"
               max="60"
-              value={profile.wateringThreshold}
-              onChange={(e) => onUpdateWateringThreshold(Number(e.target.value))}
+              value={shownThreshold}
+              onChange={(e) => setDraftThreshold(Number(e.target.value))}
+              onPointerUp={commitThreshold}
+              onKeyUp={commitThreshold}
+              onBlur={commitThreshold}
+              aria-label="Auto-trigger moisture threshold"
               className="w-full accent-emerald-600 cursor-pointer"
             />
             <div className="flex justify-between text-[10px] text-slate-400 mt-0.5">
@@ -366,10 +389,12 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
           The ESP32 firmware executes local fail-safes regardless of cloud connectivity:
         </p>
         <ul className="list-disc pl-5 space-y-1 text-emerald-800">
-          <li><strong>Relay Active-LOW Guard:</strong> Output pin starts HIGH to prevent unintended startup pulsing.</li>
-          <li><strong>Hard Timer Limit:</strong> Even if connection drops, pump shuts off strictly after runtime limit.</li>
-          <li><strong>Dry-Run Interlock:</strong> If water level is &lt; 20%, relay trigger commands can be locally protected.</li>
-          <li><strong>Enforced Cooldown:</strong> 20,000 ms mandatory rest period prevents over-saturation and pump fatigue.</li>
+          <li><strong>Relay Boot Guard:</strong> The relay is released (OFF) as the very first step at boot to prevent a startup pulse.</li>
+          <li><strong>Hard Timer Limit:</strong> Even if connection drops, the pump shuts off after its run time (5 s auto, 15 s max manual).</li>
+          <li><strong>Dry-Run Interlock:</strong> Auto-watering needs the tank at 15% or more; any run stops if the tank sensor reads dry.</li>
+          <li><strong>Enforced Cooldown:</strong> 20,000 ms rest between auto cycles prevents over-saturation and pump fatigue.</li>
+          <li><strong>Flood Lockout:</strong> After 3 auto cycles with no moisture rise, auto-watering pauses until moisture recovers.</li>
+          <li><strong>No Command Replay:</strong> Each cloud command runs once, even if the acknowledgement write fails.</li>
         </ul>
       </div>
     </div>

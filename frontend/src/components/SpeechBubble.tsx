@@ -1,6 +1,6 @@
 import React from 'react'
 import { PlantEmotion } from '../types/plant'
-import { MessageCircle, Volume2 } from 'lucide-react'
+import { Volume2 } from 'lucide-react'
 
 interface SpeechBubbleProps {
   text: string

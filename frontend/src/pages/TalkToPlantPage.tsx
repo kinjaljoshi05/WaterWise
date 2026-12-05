@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Send, Bot, User, Sparkles, Trash2, Sprout } from 'lucide-react'
+import { Send, User, Trash2, Sprout } from 'lucide-react'
 import { ChatMessage, HealthAssessment, PlantProfile, PumpState, SensorData } from '../types/plant'
-import { generatePlantResponse } from '../services/chatEngine'
 
 interface TalkToPlantPageProps {
   sensorData: SensorData
@@ -25,8 +24,8 @@ const QUICK_PROMPTS = [
 export const TalkToPlantPage: React.FC<TalkToPlantPageProps> = ({
   sensorData,
   profile,
-  health,
-  pumpState,
+  health: _health,
+  pumpState: _pumpState,
   messages,
   onSendMessage,
   onClearMessages,
