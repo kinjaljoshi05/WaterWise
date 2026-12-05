@@ -47,9 +47,10 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
   onToggleBypassTank,
 }) => {
   const [selectedDuration, setSelectedDuration] = useState<number>(5)
+  const isConnectedToHardware = isEsp32Connected || isFirebaseConnected
   const isTankLow = !bypassTank && sensorData.waterLevel < 20
-  const isTankEmpty = sensorData.waterLevel <= 0
-  const isSoilProbeDisconnected = sensorData.soilMoisture <= 0 && (sensorData.source === 'esp32')
+  const isTankEmpty = !bypassTank && sensorData.waterLevel <= 0
+  const isSoilProbeDisconnected = sensorData.soilMoisture <= 0 && (sensorData.source === 'esp32' || sensorData.source === 'firebase')
 
   const activeTelemetry: Esp32Telemetry | null = esp32Telemetry || (sensorData.source === 'firebase' ? {
     soil: sensorData.soilMoisture,
@@ -112,7 +113,7 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
               ? 'ESP32 DevKit V1 hardware direct connection (USB Serial 115200 baud)'
               : isFirebaseConnected
               ? 'Firebase Cloud Realtime Database active (Remote Over-the-Air IoT Control)'
-              : 'Local simulation mode (Connect ESP32 via USB or Cloud in header for hardware)'}
+              : 'Waiting for Firebase Cloud or USB Serial ESP32 connection'}
           </p>
         </div>
         <div>{getPumpStatusBadge()}</div>
@@ -142,11 +143,9 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             </div>
 
             <div className="bg-slate-800/60 p-2.5 rounded-2xl border border-slate-700/50">
-              <span className="text-[10px] text-slate-400 block uppercase font-semibold">DHT11 Temp / Hum</span>
-              <span className="text-base font-bold text-emerald-300">
-                {activeTelemetry.dht_ok
-                  ? `${activeTelemetry.temp}°C / ${activeTelemetry.hum}%`
-                  : 'DHT11 disconnected'}
+              <span className="text-[10px] text-slate-400 block uppercase font-semibold">Pump / Relay</span>
+              <span className={`text-base font-bold ${activeTelemetry.pump ? 'text-sky-300' : 'text-emerald-300'}`}>
+                {activeTelemetry.pump ? 'ON (RUNNING)' : 'OFF (IDLE)'}
               </span>
             </div>
 
@@ -182,19 +181,23 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
       )}
 
       {/* Safety Alert if Tank Empty or Low */}
-      {(isTankEmpty || isTankLow) && (
-        <div className="p-4 rounded-3xl bg-rose-50 border-2 border-rose-200 text-rose-900 shadow-xs flex items-start gap-3">
-          <ShieldAlert className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
+      {sensorData.waterLevel < 20 && (
+        <div className={`p-4 rounded-3xl border-2 shadow-xs flex items-start gap-3 ${
+          isTankEmpty || isTankLow
+            ? 'bg-rose-50 border-rose-200 text-rose-900'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
+        }`}>
+          <ShieldAlert className={`w-6 h-6 shrink-0 mt-0.5 ${isTankEmpty || isTankLow ? 'text-rose-600' : 'text-amber-600'}`} />
           <div className="space-y-1">
             <h4 className="font-bold text-sm">
-              {isTankEmpty ? 'PUMP BLOCKED: NO WATER DETECTED IN TANK' : 'PUMP LOCKOUT ACTIVE: RESERVOIR CRITICALLY LOW'}
+              {sensorData.waterLevel <= 0
+                ? 'WATER RESERVOIR READS 0% (EMPTY / DRY SENSOR)'
+                : 'LOW WATER RESERVOIR (< 20%)'}
             </h4>
-            <p className="text-xs text-rose-800 leading-relaxed">
-              {isTankEmpty ? (
-                <>The water reservoir reads <strong>0%</strong> (no water detected by sensor). The pump will NOT run — both automatic and manual — to prevent dry-run damage. Fill the tank with water first.</>
-              ) : (
-                <>The water reservoir is at <strong>{sensorData.waterLevel}%</strong> (below the 20% safety floor). To prevent mini DC submersible pump burnout from dry running, all automatic and manual watering commands are hardware-inhibited until the reservoir is refilled.</>
-              )}
+            <p className="text-xs leading-relaxed">
+              {bypassTank
+                ? 'Auto-watering respects tank protection, while Bypass is ON so you can still test Manual Start Watering (make sure the pump is submerged in water).'
+                : 'Auto-watering is safety-locked until water is detected in the reservoir. Manual Start Watering remains available for direct control, or toggle Bypass above.'}
             </p>
           </div>
         </div>
@@ -260,9 +263,9 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             <button
               type="button"
               onClick={() => onTriggerManualWater(selectedDuration)}
-              disabled={isTankEmpty || isTankLow || pumpState.isPumpRunning || pumpState.status === 'cooldown'}
+              disabled={!isConnectedToHardware || pumpState.isPumpRunning || pumpState.status === 'cooldown'}
               className={`flex-1 py-3 px-4 rounded-2xl font-bold text-sm shadow-xs flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-98 ${
-                isTankEmpty || isTankLow
+                !isConnectedToHardware
                   ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                   : pumpState.isPumpRunning
                   ? 'bg-sky-600 text-white animate-pulse'
@@ -273,13 +276,13 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             >
               <Droplet className="w-4 h-4" />
               <span>
-                {pumpState.isPumpRunning
+                {!isConnectedToHardware
+                  ? 'Connecting to Cloud / ESP32...'
+                  : pumpState.isPumpRunning
                   ? `Pump Running (${pumpState.remainingTimeSeconds}s)`
                   : pumpState.status === 'cooldown'
                   ? `Cooldown (${pumpState.remainingTimeSeconds}s)`
-                  : isTankEmpty
-                  ? 'Tank Empty — Pump Blocked'
-                  : `Start Irrigation (${selectedDuration}s)`}
+                  : `Start Watering (${selectedDuration}s)`}
               </span>
             </button>
 
@@ -333,15 +336,15 @@ export const PlantControlPage: React.FC<PlantControlPageProps> = ({
             </div>
             <input
               type="range"
-              min="10"
+              min="5"
               max="60"
               value={profile.wateringThreshold}
               onChange={(e) => onUpdateWateringThreshold(Number(e.target.value))}
               className="w-full accent-emerald-600 cursor-pointer"
             />
             <div className="flex justify-between text-[10px] text-slate-400 mt-0.5">
-              <span>Dry (10%)</span>
-              <span>Damp (35%)</span>
+              <span>Very Low (5%)</span>
+              <span>Half-Dip (15–30%)</span>
               <span>Moist (60%)</span>
             </div>
           </div>

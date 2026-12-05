@@ -34,7 +34,7 @@ export function generatePlantResponse(
     return `I'm good right now! My soil moisture is ${sensor.soilMoisture}%, right in my sweet spot (${profile.preferredMoisture.min}% to ${profile.preferredMoisture.max}%).`
   }
 
-  // 2. Temperature queries
+  // 2. Temperature queries (DHT11 disabled)
   if (
     q.includes('temp') ||
     q.includes('temperature') ||
@@ -43,13 +43,7 @@ export function generatePlantResponse(
     q.includes('warm') ||
     q.includes('chilly')
   ) {
-    if (sensor.temperature > profile.preferredTemp.max) {
-      return `Whew, it is pretty warm here! The sensor reads ${sensor.temperature}°C. As a ${profile.speciesDisplayName}, I prefer staying under ${profile.preferredTemp.max}°C. Could you find me a cooler spot? 🥵`
-    }
-    if (sensor.temperature < profile.preferredTemp.min) {
-      return `Brrr! It's feeling chilly at ${sensor.temperature}°C. I do best between ${profile.preferredTemp.min}°C and ${profile.preferredTemp.max}°C. Please keep me away from cold drafts!`
-    }
-    return `The temperature is lovely! It's ${sensor.temperature}°C, which is comfortably within my target of ${profile.preferredTemp.min}°C to ${profile.preferredTemp.max}°C.`
+    return `Temperature & humidity monitoring (DHT11) is currently disabled. My active sensors are Soil Moisture (${sensor.soilMoisture}%), Light (${sensor.light}), and Water Tank (${sensor.waterLevel}%).`
   }
 
   // 3. Light / Sunlight queries
@@ -101,7 +95,7 @@ export function generatePlantResponse(
     q.includes('status') ||
     q.includes('feeling')
   ) {
-    return `Hello! My name is ${profile.name}. I'm currently feeling ${health.emotion.toUpperCase()}! Overall health index is ${health.score}/100. Soil: ${sensor.soilMoisture}%, Temp: ${sensor.temperature}°C, Light: ${sensor.light}.`
+    return `Hello! My name is ${profile.name}. I'm currently feeling ${health.emotion.toUpperCase()}! Overall health index is ${health.score}/100. Soil: ${sensor.soilMoisture}%, Light: ${sensor.light}, Tank: ${sensor.waterLevel}%.`
   }
 
   // 6. Greetings
@@ -116,6 +110,6 @@ export function generatePlantResponse(
   }
 
   // 7. General fallback with context
-  return `I heard you! Right now my sensors show: Soil Moisture: ${sensor.soilMoisture}%, Temp: ${sensor.temperature}°C, Humidity: ${sensor.humidity}%, Light: ${sensor.light}. Overall status is "${health.status}". Ask me about water, sunlight, or temperature anytime!`
+  return `I heard you! Right now my live sensors show: Soil Moisture: ${sensor.soilMoisture}%, Light: ${sensor.light}, Water Tank: ${sensor.waterLevel}%. Overall status is "${health.status}". Ask me about water, sunlight, or my tank anytime!`
 }
 

@@ -2,7 +2,7 @@ export type PlantSpecies = 'monstera' | 'succulent' | 'basil' | 'snake_plant'
 
 export type PlantEmotion = 'happy' | 'thirsty' | 'hot' | 'sad' | 'warning'
 
-export type DataSource = 'simulated' | 'esp32' | 'firebase'
+export type DataSource = 'esp32' | 'firebase' | 'offline'
 
 export interface SensorData {
   soilMoisture: number // 0 - 100%
@@ -46,14 +46,6 @@ export interface HealthAssessment {
     waterTank: 'optimal' | 'warning' | 'critical'
   }
 }
-
-export type SimulationScenario =
-  | 'healthy'
-  | 'thirsty'
-  | 'hot'
-  | 'dark'
-  | 'low_tank'
-  | 'custom'
 
 export interface PumpState {
   status: 'idle' | 'watering' | 'cooldown' | 'inhibited'

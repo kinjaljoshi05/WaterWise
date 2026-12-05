@@ -4,7 +4,6 @@ export function assessPlantHealth(
   sensor: SensorData,
   profile: PlantProfile
 ): HealthAssessment {
-  // Parameter status assessments
   const paramStatus = {
     moisture: 'optimal' as 'optimal' | 'warning' | 'critical',
     temperature: 'optimal' as 'optimal' | 'warning' | 'critical',
@@ -16,93 +15,47 @@ export function assessPlantHealth(
   // 1. Soil Moisture
   let moistureScore = 100
   if (sensor.soilMoisture < profile.wateringThreshold) {
-    paramStatus.moisture = sensor.soilMoisture < profile.wateringThreshold * 0.6 ? 'critical' : 'warning'
+    paramStatus.moisture = sensor.soilMoisture < profile.wateringThreshold * 0.5 ? 'critical' : 'warning'
     const diff = profile.wateringThreshold - sensor.soilMoisture
-    moistureScore = Math.max(20, 100 - diff * 3.5)
-  } else if (sensor.soilMoisture > profile.preferredMoisture.max + 15) {
+    moistureScore = Math.max(20, 100 - diff * 4)
+  } else if (sensor.soilMoisture > profile.preferredMoisture.max + 10) {
     paramStatus.moisture = 'warning'
-    moistureScore = Math.max(40, 100 - (sensor.soilMoisture - profile.preferredMoisture.max) * 2.5)
-  } else if (
-    sensor.soilMoisture < profile.preferredMoisture.min
-  ) {
-    paramStatus.moisture = 'warning'
-    moistureScore = 80
+    moistureScore = Math.max(60, 100 - (sensor.soilMoisture - profile.preferredMoisture.max) * 2)
+  } else {
+    paramStatus.moisture = 'optimal'
+    moistureScore = 100
   }
 
-  // 2. Temperature
-  let tempScore = 100
-  if (sensor.temperature < 0) {
-    // DHT11 sensor disconnected or unread - neutral fallback
-    tempScore = 85
-    paramStatus.temperature = 'optimal'
-  } else if (sensor.temperature > profile.preferredTemp.max + 4) {
-    paramStatus.temperature = 'critical'
-    tempScore = Math.max(25, 100 - (sensor.temperature - profile.preferredTemp.max) * 8)
-  } else if (sensor.temperature > profile.preferredTemp.max) {
-    paramStatus.temperature = 'warning'
-    tempScore = 75
-  } else if (sensor.temperature < profile.preferredTemp.min - 4) {
-    paramStatus.temperature = 'critical'
-    tempScore = Math.max(30, 100 - (profile.preferredTemp.min - sensor.temperature) * 8)
-  } else if (sensor.temperature < profile.preferredTemp.min) {
-    paramStatus.temperature = 'warning'
-    tempScore = 80
-  }
-
-  // 3. Humidity
-  let humidityScore = 100
-  if (sensor.humidity < 0) {
-    // DHT11 sensor disconnected or unread - neutral fallback
-    humidityScore = 85
-    paramStatus.humidity = 'optimal'
-  } else if (sensor.humidity < profile.preferredHumidity.min - 15) {
-    paramStatus.humidity = 'warning'
-    humidityScore = 65
-  } else if (sensor.humidity < profile.preferredHumidity.min) {
-    paramStatus.humidity = 'warning'
-    humidityScore = 80
-  } else if (sensor.humidity > profile.preferredHumidity.max + 15) {
-    paramStatus.humidity = 'warning'
-    humidityScore = 75
-  }
-
-  // 4. Light
+  // 2. Light (LDR 0-4095)
   let lightScore = 100
   if (sensor.light < profile.preferredLight.min * 0.5) {
     paramStatus.light = 'critical'
-    lightScore = 40
+    lightScore = 50
   } else if (sensor.light < profile.preferredLight.min) {
     paramStatus.light = 'warning'
-    lightScore = 70
-  } else if (sensor.light > profile.preferredLight.max + 200) {
-    paramStatus.light = 'warning'
     lightScore = 75
+  } else if (sensor.light > profile.preferredLight.max + 300) {
+    paramStatus.light = 'warning'
+    lightScore = 80
   }
 
-  // 5. Water Tank
+  // 3. Water Tank
   if (sensor.waterLevel < 15) {
     paramStatus.waterTank = 'critical'
   } else if (sensor.waterLevel < 25) {
     paramStatus.waterTank = 'warning'
   }
 
-  // Weighted overall score
-  const totalScore = Math.round(
-    moistureScore * 0.4 +
-    tempScore * 0.25 +
-    lightScore * 0.2 +
-    humidityScore * 0.15
-  )
+  // Weighted overall score (Soil Moisture + Light)
+  const totalScore = Math.round(moistureScore * 0.7 + lightScore * 0.3)
 
   // Determine Emotion
   let emotion: PlantEmotion = 'happy'
-  if (paramStatus.waterTank === 'critical') {
-    emotion = 'warning'
-  } else if (sensor.soilMoisture < profile.wateringThreshold) {
+  if (sensor.soilMoisture < profile.wateringThreshold) {
     emotion = 'thirsty'
-  } else if (sensor.temperature > profile.preferredTemp.max + 3) {
-    emotion = 'hot'
-  } else if (sensor.light < profile.preferredLight.min * 0.6 || totalScore < 60) {
+  } else if (paramStatus.waterTank === 'critical') {
+    emotion = 'warning'
+  } else if (sensor.light < profile.preferredLight.min * 0.5 || totalScore < 60) {
     emotion = 'sad'
   } else if (paramStatus.waterTank === 'warning') {
     emotion = 'warning'
@@ -114,7 +67,7 @@ export function assessPlantHealth(
   let status: 'Thriving' | 'Good' | 'Needs Attention' | 'Critical' = 'Thriving'
   if (totalScore < 50 || paramStatus.moisture === 'critical') {
     status = 'Critical'
-  } else if (totalScore < 70 || paramStatus.waterTank === 'critical' || paramStatus.temperature === 'warning') {
+  } else if (totalScore < 70 || paramStatus.waterTank === 'critical') {
     status = 'Needs Attention'
   } else if (totalScore < 85) {
     status = 'Good'
@@ -126,35 +79,26 @@ export function assessPlantHealth(
   const recommendations: string[] = []
   let speechBubble = ''
 
-  if (sensor.soilMoisture <= 0 && sensor.waterLevel <= 0) {
+  if (sensor.soilMoisture >= profile.wateringThreshold && emotion === 'happy') {
+    speechBubble = `I'm feeling fantastic! Soil moisture is ${sensor.soilMoisture}% (above ${profile.wateringThreshold}% threshold) and light is ${sensor.light}.`
+    recommendations.push('Soil moisture and lighting are in healthy range. Pump stays OFF.')
+  } else if (sensor.soilMoisture <= 0 && sensor.waterLevel <= 0) {
     emotion = 'warning'
-    speechBubble = `Critical: No moisture (0%) and empty reservoir (0%)! Please insert sensor probe into soil and refill the water tank.`
+    speechBubble = `Critical: No moisture (0%) and empty reservoir (0%)! Insert soil probe and refill the water tank.`
     recommendations.push('Refill water reservoir tank with fresh water.')
-    recommendations.push('Insert capacitive soil moisture sensor firmly into plant soil.')
-  } else if (emotion === 'warning') {
-    speechBubble = `Heads up! My water reservoir is down to ${sensor.waterLevel}%. Please refill it so I can stay hydrated!`
-    recommendations.push('Refill the water reservoir tank.')
+    recommendations.push('Insert soil moisture probe into moist soil or water.')
   } else if (emotion === 'thirsty') {
-    speechBubble = `My soil moisture is at ${sensor.soilMoisture}%. I'm getting quite thirsty! Could you give me some water?`
-    recommendations.push(`Soil moisture (${sensor.soilMoisture}%) is below your target (${profile.wateringThreshold}%). Run watering cycle.`)
-  } else if (emotion === 'hot') {
-    speechBubble = `Whew, it's ${sensor.temperature}°C! That's too toasty for a ${profile.speciesDisplayName}. Mind moving me somewhere cooler?`
-    recommendations.push(`Ambient temperature (${sensor.temperature}°C) is above preferred ceiling (${profile.preferredTemp.max}°C). Move away from heat sources.`)
+    speechBubble = `My soil moisture is at ${sensor.soilMoisture}% (below ${profile.wateringThreshold}%). I'm getting thirsty!`
+    recommendations.push(`Soil moisture (${sensor.soilMoisture}%) is below target (${profile.wateringThreshold}%).`)
+  } else if (emotion === 'warning') {
+    speechBubble = `Soil moisture is good (${sensor.soilMoisture}%), but my water tank is low (${sensor.waterLevel}%). Please refill the tank!`
+    recommendations.push('Refill the water reservoir tank.')
   } else if (emotion === 'sad') {
-    if (sensor.light < profile.preferredLight.min) {
-      speechBubble = `It's pretty dim here (light level: ${sensor.light}). Could you move me closer to the window or turn on a grow light?`
-      recommendations.push(`Light intensity (${sensor.light}) is below preferred minimum (${profile.preferredLight.min}). Increase ambient lighting.`)
-    } else {
-      speechBubble = `I'm feeling a bit under the weather today. Check my sensor dials so we can fix things up together!`
-      recommendations.push('Review moisture and temperature deviations.')
-    }
+    speechBubble = `It's pretty dim here (light level: ${sensor.light}). Could you move me closer to bright indirect light?`
+    recommendations.push(`Light intensity (${sensor.light}) is below preferred minimum (${profile.preferredLight.min}).`)
   } else {
-    speechBubble = `I'm feeling fantastic! Soil moisture is ${sensor.soilMoisture}% and temperature is ${sensor.temperature}°C. Thanks for taking such great care of me!`
-    recommendations.push('All parameters within ideal target range. Keep up the good routine!')
-  }
-
-  if (sensor.waterLevel < 25 && emotion !== 'warning') {
-    recommendations.push('Water reservoir is under 25%. Plan a refill soon.')
+    speechBubble = `I'm feeling great! Soil moisture is ${sensor.soilMoisture}% and light is ${sensor.light}.`
+    recommendations.push('All active sensors are within target range.')
   }
 
   const summary = `${profile.name} (${profile.speciesDisplayName}) is currently ${status.toLowerCase()} with a health index of ${totalScore}/100.`
@@ -169,4 +113,3 @@ export function assessPlantHealth(
     parameterStatuses: paramStatus,
   }
 }
-

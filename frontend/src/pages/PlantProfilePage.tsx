@@ -196,60 +196,16 @@ export const PlantProfilePage: React.FC<PlantProfilePageProps> = ({
             </div>
           </div>
 
-          {/* Temperature Range */}
-          <div>
-            <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
-              <span>Comfort Temperature Range</span>
-              <span className="text-amber-700 font-bold">
-                {profile.preferredTemp.min}°C – {profile.preferredTemp.max}°C
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <span className="text-[10px] text-slate-400">Min Temp (°C)</span>
-                <input
-                  type="range"
-                  min="12"
-                  max="24"
-                  value={profile.preferredTemp.min}
-                  onChange={(e) =>
-                    setProfile({
-                      ...profile,
-                      preferredTemp: { ...profile.preferredTemp, min: Number(e.target.value) },
-                    })
-                  }
-                  className="w-full accent-amber-600"
-                />
-              </div>
-              <div>
-                <span className="text-[10px] text-slate-400">Max Temp (°C)</span>
-                <input
-                  type="range"
-                  min="25"
-                  max="38"
-                  value={profile.preferredTemp.max}
-                  onChange={(e) =>
-                    setProfile({
-                      ...profile,
-                      preferredTemp: { ...profile.preferredTemp, max: Number(e.target.value) },
-                    })
-                  }
-                  className="w-full accent-amber-600"
-                />
-              </div>
-            </div>
-          </div>
-
           {/* Light Floor Target */}
           <div>
             <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
               <span>Minimum Light Threshold (LDR ADC)</span>
-              <span className="text-yellow-700 font-bold">{profile.preferredLight.min} / 1023</span>
+              <span className="text-yellow-700 font-bold">{profile.preferredLight.min} / 4095</span>
             </div>
             <input
               type="range"
               min="100"
-              max="800"
+              max="2000"
               step="50"
               value={profile.preferredLight.min}
               onChange={(e) =>
@@ -270,7 +226,7 @@ export const PlantProfilePage: React.FC<PlantProfilePageProps> = ({
             </div>
             <input
               type="range"
-              min="15"
+              min="5"
               max="50"
               value={profile.wateringThreshold}
               onChange={(e) => setProfile({ ...profile, wateringThreshold: Number(e.target.value) })}

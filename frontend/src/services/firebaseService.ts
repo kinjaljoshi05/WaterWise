@@ -1,7 +1,7 @@
 /**
  * Firebase Realtime Database Cloud IoT Service for WaterWise 2.0.
  * Enables serverless, cloud-synchronized telemetry, bidirectional pump controls,
- * and persistent history across mobile, desktop, and ESP32.
+ * and persistent history/events across mobile, desktop, and ESP32.
  */
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app'
 import {
@@ -10,6 +10,8 @@ import {
   onValue,
   set,
   push,
+  query,
+  limitToLast,
   serverTimestamp,
   Database,
   Unsubscribe,
@@ -30,6 +32,9 @@ const firebaseConfig = {
 
 type TelemetryListener = (telemetry: Esp32Telemetry) => void
 type CloudStatusListener = (connected: boolean, error?: string) => void
+type HistoryListener = (history: HistoryPoint[]) => void
+type EventsListener = (events: PlantEvent[]) => void
+type ProfileListener = (profile: PlantProfile | null) => void
 
 class FirebaseCloudService {
   private app: FirebaseApp | null = null
@@ -38,8 +43,11 @@ class FirebaseCloudService {
   private _isConnected: boolean = false
   private telemetryListeners: Set<TelemetryListener> = new Set()
   private statusListeners: Set<CloudStatusListener> = new Set()
-  private unsubTelemetry: Unsubscribe | null = null
-  private unsubConnected: Unsubscribe | null = null
+  private historyListeners: Set<HistoryListener> = new Set()
+  private eventsListeners: Set<EventsListener> = new Set()
+  private profileListeners: Set<ProfileListener> = new Set()
+  private unsubs: Unsubscribe[] = []
+  private lastHistoryLoggedMs: number = 0
 
   constructor() {
     this.initFirebase()
@@ -56,9 +64,7 @@ class FirebaseCloudService {
     this._isConfigured = hasRequiredConfig
 
     if (!hasRequiredConfig) {
-      console.info(
-        '🌱 [WaterWise Cloud] Firebase credentials not configured in .env. Operating in local hardware/simulation mode.'
-      )
+      console.error('❌ [WaterWise Cloud] Missing Firebase credentials in frontend/.env')
       return
     }
 
@@ -86,44 +92,101 @@ class FirebaseCloudService {
 
     // 1. Connection state monitoring (.info/connected)
     const connectedRef = ref(this.db, '.info/connected')
-    this.unsubConnected = onValue(
-      connectedRef,
-      (snapshot) => {
-        const connected = Boolean(snapshot.val())
-        this._isConnected = connected
-        this.statusListeners.forEach((listener) => listener(connected))
-      },
-      (error) => {
-        this.statusListeners.forEach((listener) => listener(false, error.message))
-      }
+    this.unsubs.push(
+      onValue(
+        connectedRef,
+        (snapshot) => {
+          const connected = Boolean(snapshot.val())
+          this._isConnected = connected
+          this.statusListeners.forEach((listener) => listener(connected))
+        },
+        (error) => {
+          this.statusListeners.forEach((listener) => listener(false, error.message))
+        }
+      )
     )
 
     // 2. Real-time telemetry subscription from ESP32
     const telemetryRef = ref(this.db, 'waterwise/telemetry')
-    this.unsubTelemetry = onValue(telemetryRef, (snapshot) => {
-      const val = snapshot.val()
-      if (val) {
-        const telemetry: Esp32Telemetry = {
-          soil: Number(val.soil ?? 0),
-          soil_raw: Number(val.soil_raw ?? 0),
-          has_soil: val.has_soil ?? (Number(val.soil ?? 0) > 0),
-          temp: Number(val.temp ?? -1),
-          hum: Number(val.hum ?? -1),
-          dht_ok: Boolean(val.dht_ok),
-          light: Number(val.light ?? 0),
-          tank: Number(val.tank ?? 0),
-          tank_raw: Number(val.tank_raw ?? 0),
-          has_water: val.has_water ?? (Number(val.tank ?? 0) > 0),
-          pump: Boolean(val.pump),
-          auto_w: val.auto_w ?? true,
-          threshold: Number(val.threshold ?? 30),
-          rem_time: Number(val.rem_time ?? 0),
-          cooldown: Number(val.cooldown ?? 0),
-          bypass_tank: Boolean(val.bypass_tank),
+    this.unsubs.push(
+      onValue(telemetryRef, (snapshot) => {
+        const val = snapshot.val()
+        if (val) {
+          const telemetry: Esp32Telemetry = {
+            soil: Number(val.soil ?? 0),
+            soil_raw: Number(val.soil_raw ?? 0),
+            has_soil: val.has_soil ?? Number(val.soil ?? 0) > 0,
+            temp: Number(val.temp ?? -1),
+            hum: Number(val.hum ?? -1),
+            dht_ok: Boolean(val.dht_ok),
+            light: Number(val.light ?? 0),
+            tank: Number(val.tank ?? 0),
+            tank_raw: Number(val.tank_raw ?? 0),
+            has_water: val.has_water ?? Number(val.tank ?? 0) > 0,
+            pump: Boolean(val.pump),
+            auto_w: val.auto_w ?? true,
+            threshold: Number(val.threshold ?? 30),
+            rem_time: Number(val.rem_time ?? 0),
+            cooldown: Number(val.cooldown ?? 0),
+            bypass_tank: Boolean(val.bypass_tank),
+          }
+          this.telemetryListeners.forEach((l) => l(telemetry))
         }
-        this.telemetryListeners.forEach((l) => l(telemetry))
-      }
-    })
+      })
+    )
+
+    // 3. Real-time rolling history from Firebase
+    const historyQuery = query(ref(this.db, 'waterwise/history'), limitToLast(30))
+    this.unsubs.push(
+      onValue(historyQuery, (snapshot) => {
+        const val = snapshot.val()
+        if (!val) {
+          this.historyListeners.forEach((l) => l([]))
+          return
+        }
+        const points: HistoryPoint[] = Object.values(val).map((item: any) => ({
+          time: String(item.time ?? ''),
+          moisture: Number(item.moisture ?? 0),
+          temperature: Number(item.temperature ?? -1),
+          humidity: Number(item.humidity ?? -1),
+          light: Number(item.light ?? 0),
+          healthScore: Number(item.healthScore ?? 0),
+        }))
+        this.historyListeners.forEach((l) => l(points))
+      })
+    )
+
+    // 4. Real-time events & audit trail from Firebase
+    const eventsQuery = query(ref(this.db, 'waterwise/events'), limitToLast(50))
+    this.unsubs.push(
+      onValue(eventsQuery, (snapshot) => {
+        const val = snapshot.val()
+        if (!val) {
+          this.eventsListeners.forEach((l) => l([]))
+          return
+        }
+        const items: PlantEvent[] = Object.values(val)
+          .map((item: any) => ({
+            id: String(item.id ?? `evt-${item.timestamp ?? Math.random()}`),
+            timestamp: String(item.timestamp ?? new Date().toISOString()),
+            type: item.type ?? 'system',
+            title: String(item.title ?? 'System Event'),
+            description: String(item.description ?? ''),
+            severity: item.severity ?? 'info',
+          }))
+          .reverse()
+        this.eventsListeners.forEach((l) => l(items))
+      })
+    )
+
+    // 5. Persisted plant profile from Firebase
+    const profileRef = ref(this.db, 'waterwise/profile')
+    this.unsubs.push(
+      onValue(profileRef, (snapshot) => {
+        const val = snapshot.val()
+        this.profileListeners.forEach((l) => l(val ? (val as PlantProfile) : null))
+      })
+    )
   }
 
   public onTelemetry(listener: TelemetryListener): () => void {
@@ -137,16 +200,32 @@ class FirebaseCloudService {
     return () => this.statusListeners.delete(listener)
   }
 
+  public onHistory(listener: HistoryListener): () => void {
+    this.historyListeners.add(listener)
+    return () => this.historyListeners.delete(listener)
+  }
+
+  public onEvents(listener: EventsListener): () => void {
+    this.eventsListeners.add(listener)
+    return () => this.eventsListeners.delete(listener)
+  }
+
+  public onProfile(listener: ProfileListener): () => void {
+    this.profileListeners.add(listener)
+    return () => this.profileListeners.delete(listener)
+  }
+
   // ==========================================
   // CLOUD COMMANDS (Browser/Mobile -> ESP32)
   // ==========================================
 
-  public async startWatering(durationSeconds: number = 5): Promise<void> {
+  public async startWatering(durationSeconds: number = 5, force: boolean = true): Promise<void> {
     if (!this.db) return
     const commandRef = ref(this.db, 'waterwise/commands')
     await set(commandRef, {
       cmd: 'PUMP_ON',
       duration: durationSeconds,
+      force,
       ack: false,
       timestamp: Date.now(),
     })
@@ -199,8 +278,26 @@ class FirebaseCloudService {
   // CLOUD DATA PERSISTENCE & HISTORY
   // ==========================================
 
+  public async publishTelemetry(telemetry: Esp32Telemetry): Promise<void> {
+    if (!this.db) return
+    try {
+      const telemetryRef = ref(this.db, 'waterwise/telemetry')
+      await set(telemetryRef, {
+        ...telemetry,
+        device_status: 'online',
+        updatedAt: serverTimestamp(),
+      })
+    } catch (err) {
+      console.warn('Could not publish telemetry to Firebase:', err)
+    }
+  }
+
   public async logHistoryPoint(point: HistoryPoint): Promise<void> {
     if (!this.db) return
+    const now = Date.now()
+    if (now - this.lastHistoryLoggedMs < 15000) return
+    this.lastHistoryLoggedMs = now
+
     try {
       const historyRef = ref(this.db, 'waterwise/history')
       await push(historyRef, {

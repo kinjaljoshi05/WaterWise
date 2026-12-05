@@ -4,8 +4,7 @@
 #include <WiFi.h>
 #include <Firebase_ESP_Client.h>
 
-// Token and RTDB helpers from mobizt library
-#include <addons/TokenHelper.h>
+// RTDB helpers from mobizt library
 #include <addons/RTDBHelper.h>
 
 // Cloud Secrets Header
@@ -21,12 +20,11 @@
 // =====================================================
 // WATERWISE 2.0 - FIRMWARE
 // ESP32 + Cloud IoT (Firebase Realtime Database)
-// DHT11 + Soil Moisture + LDR + Water Level + Relay Pump
-// Clean JSON Telemetry + Over-The-Air Cloud Remote Control
+// Soil Moisture + Water Level + LDR + DHT11 + Relay Pump
 // =====================================================
 
 // ---------- PIN DEFINITIONS ----------
-#define SOIL_PIN        34   // Capacitive Soil Moisture Sensor (ADC1_CH6 - WiFi safe)
+#define SOIL_PIN        34   // Soil Moisture Sensor (ADC1_CH6 - WiFi safe)
 #define DHT_PIN          4   // DHT11 Data Pin
 #define DHT_TYPE     DHT11   // Sensor Model
 #define LDR_PIN         35   // Light Dependent Resistor (ADC1_CH7 - WiFi safe)
@@ -40,34 +38,33 @@
 #define BUILTIN_LED_PIN  2   // Onboard Blue LED (Telemetry Heartbeat / Pump indicator)
 
 // ---------- RELAY LOGIC ----------
-// Standard 5V relay modules: Active-LOW (LOW turns relay ON, HIGH turns it OFF)
+// Standard 5V relay modules: Active-LOW (LOW turns relay ON, High-Z / HIGH turns it OFF).
+// Using INPUT (High-Z) for OFF guarantees 5V Active-LOW relay modules do NOT stay latched ON by 3.3V GPIO HIGH.
 #define RELAY_ACTIVE_LOW true
 
-#if RELAY_ACTIVE_LOW
-  #define RELAY_ON  LOW
-  #define RELAY_OFF HIGH
-#else
-  #define RELAY_ON  HIGH
-  #define RELAY_OFF LOW
-#endif
-
 // ---------- SENSOR CALIBRATION ----------
-#define SOIL_DRY_ADC     2750  // ADC reading above this = completely dry soil / air (0% moisture)
-#define SOIL_WET_ADC     1350  // ADC reading below this = saturated soil (100% moisture)
-#define SOIL_DISCONN_ADC  500  // ADC below this = disconnected/invalid sensor reading (treated as 0%)
+#define SOIL_DRY_ADC     3000  // ADC >= this = completely dry soil / air (0% moisture)
+#define SOIL_WET_ADC     1600  // ADC <= this = dipped in water / saturated soil (100% moisture)
+#define SOIL_OPEN_AIR_ADC 3950 // ADC >= this = probe in open air (auto-watering safety guard)
 
 #define WATER_EMPTY_ADC   150  // Empty tank ADC floor
 #define WATER_FULL_ADC   2400  // Full tank ADC ceiling
 
-int calculateSoilMoisture(int raw) {
-  if (raw < SOIL_DISCONN_ADC || raw > 4050) {
-    return 0; // Sensor disconnected, floating, or open air
+int readAnalogAveraged(uint8_t pin, uint8_t samples = 5) {
+  long sum = 0;
+  for (uint8_t i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delay(2);
   }
+  return (int)(sum / samples);
+}
+
+int calculateSoilMoisture(int raw) {
   if (raw >= SOIL_DRY_ADC) {
-    return 0; // Completely dry / air (no moisture)
+    return 0; // Completely dry / air (0% moisture)
   }
   if (raw <= SOIL_WET_ADC) {
-    return 100; // Saturated
+    return 100; // Saturated / dipped in water (100% moisture)
   }
   int percent = (int)map(raw, SOIL_DRY_ADC, SOIL_WET_ADC, 0, 100);
   return constrain(percent, 0, 100);
@@ -85,19 +82,24 @@ int calculateWaterLevel(int raw) {
 }
 
 // ---------- DEFAULT OPERATION PARAMETERS ----------
-int soilThreshold = 30;                 // Moisture % threshold (below this = dry/needs water)
+int soilThreshold = 15;                 // Very low threshold % (happy & stops pump as soon as probe touches water/moisture)
 bool autoWateringEnabled = true;        // Auto watering enabled by default
-bool bypassTankProtection = false;      // SAFETY DEFAULT: false — pump blocked when tank is empty
-unsigned long pumpRunDurationMs = 5000; // 5 seconds pump run time
+bool bypassTankProtection = false;      // SAFETY DEFAULT: false — auto-watering blocked when tank empty
+unsigned long pumpRunDurationMs = 5000; // 5 seconds max pump run time per cycle
 const unsigned long WATERING_COOLDOWN_MS = 20000; // 20s cooldown between auto-watering cycles
+const unsigned long WIFI_RETRY_INTERVAL_MS = 30000;
 
 // ---------- STATE VARIABLES ----------
 bool pumpRunning = false;
+bool manualPumpActive = false;
+bool forceManualRun = false;
+bool hasWateredOnce = false;
 unsigned long pumpEndTime = 0;
 unsigned long lastWateringTime = 0;
 unsigned long lastTelemetryTime = 0;
 unsigned long lastDhtReadTime = 0;
 unsigned long lastFirebaseSyncTime = 0;
+unsigned long lastWifiRetryTime = 0;
 
 float lastValidTemp = -1.0;
 float lastValidHum = -1.0;
@@ -107,37 +109,56 @@ bool dhtValid = false;
 DHT dht(DHT_PIN, DHT_TYPE);
 
 // ---------- FIREBASE CLOUD OBJECTS ----------
-FirebaseData fbdoTelemetry;
-FirebaseData fbdoCommands;
+FirebaseData fbdo;
 FirebaseAuth fbAuth;
 FirebaseConfig fbConfig;
 bool firebaseReady = false;
 
 // Forward declarations
+void applyRelayPin(bool on);
 void handleIncomingSerial();
 void executeCommand(const JsonDocument& doc);
-void setPump(bool on);
+void setPump(bool on, bool isManual = false, bool forceRun = false);
 void sendTelemetry();
 void updateLeds(int soilPercent);
 void initWiFiAndFirebase();
 void syncFirebaseCloud(int soilPercent, int soilRaw, int lightRaw, int tankPercent, int tankRaw);
 
 // =====================================================
+// RELAY HARDWARE DRIVER (Boot-Safe)
+// =====================================================
+void applyRelayPin(bool on) {
+#if RELAY_ACTIVE_LOW
+  if (on) {
+    digitalWrite(RELAY_PIN, LOW);
+    pinMode(RELAY_PIN, OUTPUT);
+  } else {
+    // High-Z INPUT prevents 5V relay modules from staying ON at 3.3V ESP32 HIGH
+    pinMode(RELAY_PIN, INPUT);
+  }
+#else
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, on ? HIGH : LOW);
+#endif
+}
+
+// =====================================================
 // SETUP
 // =====================================================
 void setup() {
+  // CRITICAL FIRST LINE: Force relay OFF before anything else to prevent startup motor pulse
+  applyRelayPin(false);
+  pumpRunning = false;
+  manualPumpActive = false;
+  forceManualRun = false;
+
   Serial.begin(115200);
 
   // Configure output pins
-  pinMode(RELAY_PIN, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(GREEN_LED_PIN, OUTPUT);
   pinMode(RED_LED_PIN, OUTPUT);
   pinMode(BUILTIN_LED_PIN, OUTPUT);
-
-  // CRITICAL REQUIREMENT: Pump MUST be explicitly STOPPED at startup!
-  digitalWrite(RELAY_PIN, RELAY_OFF);
-  pumpRunning = false;
 
   // Turn off all indicators at startup
   digitalWrite(BUZZER_PIN, LOW);
@@ -171,59 +192,56 @@ void loop() {
   // 1. Always process incoming serial commands immediately (non-blocking)
   handleIncomingSerial();
 
-  // 2. Read DHT11 sensor periodically (min 2.5 seconds interval)
-  if (now - lastDhtReadTime >= 2500 || lastDhtReadTime == 0) {
-    lastDhtReadTime = now;
-    float h = dht.readHumidity();
-    float t = dht.readTemperature();
+  // 2. DHT11 disabled (not installed in hardware)
+  dhtValid = false;
 
-    if (!isnan(h) && !isnan(t) && h > 0.0 && t > 0.0) {
-      lastValidHum = h;
-      lastValidTemp = t;
-      dhtValid = true;
-    } else {
-      dhtValid = false;
-    }
-  }
-
-  // 3. Read Analog Sensors
-  int soilRaw = analogRead(SOIL_PIN);
-  int waterRaw = analogRead(WATER_PIN);
-  int lightRaw = analogRead(LDR_PIN);
+  // 3. Read Analog Sensors (averaged to reject ADC noise)
+  int soilRaw = readAnalogAveraged(SOIL_PIN);
+  int waterRaw = readAnalogAveraged(WATER_PIN);
+  int lightRaw = readAnalogAveraged(LDR_PIN);
 
   // Compute normalized percentages using calibrated physical models
   int soilPercent = calculateSoilMoisture(soilRaw);
   int tankPercent = calculateWaterLevel(waterRaw);
 
-  // Detect whether sensors are physically connected / in valid medium
-  bool soilProbeValid = (soilRaw >= SOIL_DISCONN_ADC && soilRaw < 4050);
+  // Detect whether probes are in valid medium
+  bool soilProbeValid = (soilRaw < SOIL_OPEN_AIR_ADC);
   bool tankSensorDetectsWater = (waterRaw > WATER_EMPTY_ADC);
 
   // 4. Autonomous Watering Logic
-  // SAFETY RULES:
-  //   a) Soil probe must be physically in soil (not floating in air)
-  //   b) Soil moisture must be below threshold (plant actually needs water)
-  //   c) Tank must have water — bypass only skips the 15% minimum, NOT a completely empty tank (0%)
+  //   a) Soil probe must be in soil (not floating in open air >= 3950)
+  //   b) Soil moisture must be below threshold (if dipped in water, soilPercent == 100 -> false)
+  //   c) Tank must have water (unless bypassTankProtection is enabled)
   //   d) Cooldown must not be active
   bool soilNeedsWater = soilProbeValid && (soilPercent < soilThreshold);
-  bool tankHasWater = tankSensorDetectsWater && (bypassTankProtection || (tankPercent >= 15));
-  bool cooldownActive = (now - lastWateringTime < WATERING_COOLDOWN_MS);
+  bool tankHasWater = (tankSensorDetectsWater && (tankPercent >= 15)) || bypassTankProtection;
+  bool cooldownActive = hasWateredOnce && (now - lastWateringTime < WATERING_COOLDOWN_MS);
 
   if (autoWateringEnabled && !pumpRunning && soilNeedsWater && tankHasWater && !cooldownActive) {
-    setPump(true);
+    pumpRunDurationMs = 5000;
+    setPump(true, false, false);
     pumpEndTime = now + pumpRunDurationMs;
   }
 
-  // 5. Automatic Pump Shutdown Timer
-  if (pumpRunning && (now >= pumpEndTime)) {
-    setPump(false);
+  // 5a. Auto-watering STOP IMMEDIATELY when soil moisture reaches threshold!
+  if (pumpRunning && !manualPumpActive && (soilPercent >= soilThreshold)) {
+    setPump(false, false, false);
     lastWateringTime = now;
+    hasWateredOnce = true;
   }
 
-  // 5b. HARD SAFETY: If pump is running but tank just went empty, kill pump immediately
-  if (pumpRunning && !tankSensorDetectsWater && !bypassTankProtection) {
-    setPump(false);
+  // 5b. Hard Safety Timer Shutdown (for both auto and manual cycles)
+  if (pumpRunning && (now >= pumpEndTime)) {
+    setPump(false, false, false);
     lastWateringTime = now;
+    hasWateredOnce = true;
+  }
+
+  // 5c. Hard Dry-Run Safety (when not forced manually and not bypassed)
+  if (pumpRunning && !forceManualRun && !tankSensorDetectsWater && !bypassTankProtection) {
+    setPump(false, false, false);
+    lastWateringTime = now;
+    hasWateredOnce = true;
   }
 
   // 6. Update Purposeful LED Status
@@ -242,8 +260,15 @@ void loop() {
     }
   }
 
-  // 8. Cloud Telemetry & Remote Command Synchronization (every 2500ms)
-  if (now - lastFirebaseSyncTime >= 2500) {
+  // 8. Cloud Telemetry & Remote Command Synchronization (every 1000ms)
+  if (strlen(WIFI_SSID) > 0 && WiFi.status() != WL_CONNECTED) {
+    if (now - lastWifiRetryTime >= WIFI_RETRY_INTERVAL_MS) {
+      lastWifiRetryTime = now;
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
+  }
+
+  if (now - lastFirebaseSyncTime >= 1000) {
     lastFirebaseSyncTime = now;
     syncFirebaseCloud(soilPercent, soilRaw, lightRaw, tankPercent, waterRaw);
   }
@@ -254,19 +279,20 @@ void loop() {
 // =====================================================
 // PUMP CONTROLLER
 // =====================================================
-void setPump(bool on) {
+void setPump(bool on, bool isManual, bool forceRun) {
   pumpRunning = on;
+  manualPumpActive = on ? isManual : false;
+  forceManualRun = on ? forceRun : false;
+
   if (on) {
-    digitalWrite(RELAY_PIN, RELAY_ON);
+    applyRelayPin(true);
     digitalWrite(BUILTIN_LED_PIN, HIGH);
-    // Short audible notification click
     digitalWrite(BUZZER_PIN, HIGH);
     delay(40);
     digitalWrite(BUZZER_PIN, LOW);
   } else {
-    digitalWrite(RELAY_PIN, RELAY_OFF);
+    applyRelayPin(false);
     digitalWrite(BUILTIN_LED_PIN, LOW);
-    // Short stop click
     digitalWrite(BUZZER_PIN, HIGH);
     delay(20);
     digitalWrite(BUZZER_PIN, LOW);
@@ -294,9 +320,9 @@ void updateLeds(int soilPercent) {
 // TELEMETRY OUTPUT (JSON over Serial)
 // =====================================================
 void sendTelemetry() {
-  int soilRaw = analogRead(SOIL_PIN);
-  int lightRaw = analogRead(LDR_PIN);
-  int waterRaw = analogRead(WATER_PIN);
+  int soilRaw = readAnalogAveraged(SOIL_PIN);
+  int lightRaw = readAnalogAveraged(LDR_PIN);
+  int waterRaw = readAnalogAveraged(WATER_PIN);
 
   int soilPercent = calculateSoilMoisture(soilRaw);
   int tankPercent = calculateWaterLevel(waterRaw);
@@ -308,21 +334,21 @@ void sendTelemetry() {
   }
 
   int cooldownRemaining = 0;
-  if (!pumpRunning && (now - lastWateringTime < WATERING_COOLDOWN_MS)) {
+  if (!pumpRunning && hasWateredOnce && (now - lastWateringTime < WATERING_COOLDOWN_MS)) {
     cooldownRemaining = (int)((WATERING_COOLDOWN_MS - (now - lastWateringTime)) / 1000);
   }
 
   JsonDocument doc;
   doc["soil"]       = soilPercent;
   doc["soil_raw"]   = soilRaw;
-  doc["has_soil"]   = (soilPercent > 0);
+  doc["has_soil"]   = (soilRaw < SOIL_OPEN_AIR_ADC);
   doc["temp"]       = dhtValid ? lastValidTemp : (lastValidTemp > 0 ? lastValidTemp : -1.0);
   doc["hum"]        = dhtValid ? lastValidHum : (lastValidHum > 0 ? lastValidHum : -1.0);
   doc["dht_ok"]     = dhtValid;
   doc["light"]      = lightRaw;
   doc["tank"]       = tankPercent;
   doc["tank_raw"]   = waterRaw;
-  doc["has_water"]  = (tankPercent > 0);
+  doc["has_water"]  = (waterRaw > WATER_EMPTY_ADC);
   doc["pump"]       = pumpRunning;
   doc["auto_w"]     = autoWateringEnabled;
   doc["threshold"]  = soilThreshold;
@@ -336,7 +362,7 @@ void sendTelemetry() {
 }
 
 // =====================================================
-// SERIAL COMMAND PROCESSOR (From Frontend WebSerial)
+// SERIAL COMMAND PROCESSOR (From WebSerial or Cloud Bridge)
 // =====================================================
 void handleIncomingSerial() {
   while (Serial.available() > 0) {
@@ -356,20 +382,22 @@ void executeCommand(const JsonDocument& doc) {
   const char* cmd = doc["cmd"] | "";
 
   if (strcmp(cmd, "PUMP_ON") == 0) {
-    int waterRawNow = analogRead(WATER_PIN);
-    bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection;
+    int waterRawNow = readAnalogAveraged(WATER_PIN);
+    bool force = doc["force"] | false;
+    bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection || force;
     if (tankOk) {
       int duration = doc["duration"] | 5;
       duration = constrain(duration, 1, 15);
       pumpRunDurationMs = duration * 1000UL;
-      setPump(true);
+      setPump(true, true, force);
       pumpEndTime = millis() + pumpRunDurationMs;
     }
     sendTelemetry();
   }
   else if (strcmp(cmd, "PUMP_OFF") == 0) {
-    setPump(false);
+    setPump(false, false, false);
     lastWateringTime = millis();
+    hasWateredOnce = true;
     sendTelemetry();
   }
   else if (strcmp(cmd, "AUTO") == 0) {
@@ -400,7 +428,7 @@ void executeCommand(const JsonDocument& doc) {
 // =====================================================
 void initWiFiAndFirebase() {
   if (strlen(WIFI_SSID) == 0) {
-    Serial.println("{\"status\":\"WIFI_OFFLINE\",\"msg\":\"No Wi-Fi credentials in secrets.h. Running in offline mode.\"}");
+    Serial.println("{\"status\":\"WIFI_OFFLINE\",\"msg\":\"No Wi-Fi credentials in secrets.h. Running in USB/Bridge mode.\"}");
     return;
   }
 
@@ -411,33 +439,31 @@ void initWiFiAndFirebase() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-  // Quick 6-second non-blocking timeout so ESP32 doesn't freeze without Wi-Fi
+  // Non-blocking 6-second timeout so ESP32 never hangs without 2.4GHz Wi-Fi
   unsigned long startAttempt = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - startAttempt < 6000)) {
     delay(250);
+  }
+
+  if (strlen(FIREBASE_HOST) > 0) {
+    fbConfig.database_url = FIREBASE_HOST;
+    fbConfig.signer.test_mode = true;
+    Firebase.reconnectNetwork(true);
+    fbdo.setBSSLBufferSize(4096, 1024);
+    fbdo.setResponseSize(2048);
+    Firebase.begin(&fbConfig, &fbAuth);
+    firebaseReady = true;
   }
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("{\"status\":\"WIFI_CONNECTED\",\"ip\":\"");
     Serial.print(WiFi.localIP());
     Serial.println("\"}");
-
-    if (strlen(FIREBASE_HOST) > 0 && strlen(FIREBASE_AUTH) > 0) {
-      fbConfig.api_key = FIREBASE_AUTH;
-      fbConfig.database_url = FIREBASE_HOST;
-
-      Firebase.reconnectWiFi(true);
-      fbdoTelemetry.setResponseSize(1024);
-      fbdoCommands.setResponseSize(1024);
-
-      Firebase.begin(&fbConfig, &fbAuth);
-      firebaseReady = true;
+    if (firebaseReady) {
       Serial.println("{\"status\":\"FIREBASE_CONNECTED\",\"host\":\"" FIREBASE_HOST "\"}");
-    } else {
-      Serial.println("{\"status\":\"FIREBASE_SKIPPED\",\"msg\":\"Firebase host or auth key empty in secrets.h.\"}");
     }
   } else {
-    Serial.println("{\"status\":\"WIFI_TIMEOUT\",\"msg\":\"Could not reach Wi-Fi AP. Operating in offline/USB mode.\"}");
+    Serial.println("{\"status\":\"WIFI_TIMEOUT\",\"msg\":\"2.4GHz Wi-Fi not found yet; retrying in background (USB/Bridge active).\"}");
   }
 }
 
@@ -456,39 +482,42 @@ void syncFirebaseCloud(int soilPercent, int soilRaw, int lightRaw, int tankPerce
   }
 
   int cooldownRemaining = 0;
-  if (!pumpRunning && (now - lastWateringTime < WATERING_COOLDOWN_MS)) {
+  if (!pumpRunning && hasWateredOnce && (now - lastWateringTime < WATERING_COOLDOWN_MS)) {
     cooldownRemaining = (int)((WATERING_COOLDOWN_MS - (now - lastWateringTime)) / 1000);
   }
 
   // 1. Check for Remote Commands from Cloud
-  if (Firebase.RTDB.getJSON(&fbdoCommands, "/waterwise/commands")) {
-    if (fbdoCommands.dataType() == "json") {
-      FirebaseJson &json = fbdoCommands.jsonObject();
+  if (Firebase.RTDB.getJSON(&fbdo, "/waterwise/commands")) {
+    if (fbdo.dataType() == "json") {
+      FirebaseJson &json = fbdo.jsonObject();
       FirebaseJsonData jsonData;
 
       json.get(jsonData, "ack");
-      bool isAcked = jsonData.boolValue;
+      bool isAcked = jsonData.success ? jsonData.boolValue : true;
 
       if (!isAcked) {
         json.get(jsonData, "cmd");
         String cmd = jsonData.stringValue;
 
         if (cmd == "PUMP_ON") {
-          int waterRawNow = analogRead(WATER_PIN);
-          bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection;
+          int waterRawNow = readAnalogAveraged(WATER_PIN);
+          json.get(jsonData, "force");
+          bool force = jsonData.success ? jsonData.boolValue : true;
+          bool tankOk = (waterRawNow > WATER_EMPTY_ADC) || bypassTankProtection || force;
           if (tankOk) {
             json.get(jsonData, "duration");
             int duration = jsonData.intValue;
             if (duration <= 0) duration = 5;
             duration = constrain(duration, 1, 15);
             pumpRunDurationMs = duration * 1000UL;
-            setPump(true);
+            setPump(true, true, force);
             pumpEndTime = millis() + pumpRunDurationMs;
           }
         }
         else if (cmd == "PUMP_OFF") {
-          setPump(false);
+          setPump(false, false, false);
           lastWateringTime = millis();
+          hasWateredOnce = true;
         }
         else if (cmd == "AUTO") {
           json.get(jsonData, "enabled");
@@ -504,24 +533,28 @@ void syncFirebaseCloud(int soilPercent, int soilRaw, int lightRaw, int tankPerce
         }
 
         // Mark command as acknowledged in Firebase
-        Firebase.RTDB.setBool(&fbdoCommands, "/waterwise/commands/ack", true);
+        Firebase.RTDB.setBool(&fbdo, "/waterwise/commands/ack", true);
         sendTelemetry();
       }
     }
+  } else {
+    Serial.print("{\"status\":\"FIREBASE_CMD_ERR\",\"msg\":\"");
+    Serial.print(fbdo.errorReason());
+    Serial.println("\"}");
   }
 
   // 2. Publish Live Telemetry to Cloud Database
   FirebaseJson telemetryJson;
   telemetryJson.set("soil", soilPercent);
   telemetryJson.set("soil_raw", soilRaw);
-  telemetryJson.set("has_soil", (soilPercent > 0));
+  telemetryJson.set("has_soil", (soilRaw < SOIL_OPEN_AIR_ADC));
   telemetryJson.set("temp", dhtValid ? lastValidTemp : (lastValidTemp > 0 ? lastValidTemp : -1.0));
   telemetryJson.set("hum", dhtValid ? lastValidHum : (lastValidHum > 0 ? lastValidHum : -1.0));
   telemetryJson.set("dht_ok", dhtValid);
   telemetryJson.set("light", lightRaw);
   telemetryJson.set("tank", tankPercent);
   telemetryJson.set("tank_raw", tankRaw);
-  telemetryJson.set("has_water", (tankPercent > 0));
+  telemetryJson.set("has_water", (tankRaw > WATER_EMPTY_ADC));
   telemetryJson.set("pump", pumpRunning);
   telemetryJson.set("auto_w", autoWateringEnabled);
   telemetryJson.set("threshold", soilThreshold);
@@ -530,5 +563,9 @@ void syncFirebaseCloud(int soilPercent, int soilRaw, int lightRaw, int tankPerce
   telemetryJson.set("bypass_tank", bypassTankProtection);
   telemetryJson.set("device_status", "online");
 
-  Firebase.RTDB.updateNode(&fbdoTelemetry, "/waterwise/telemetry", &telemetryJson);
+  if (!Firebase.RTDB.updateNode(&fbdo, "/waterwise/telemetry", &telemetryJson)) {
+    Serial.print("{\"status\":\"FIREBASE_TEL_ERR\",\"msg\":\"");
+    Serial.print(fbdo.errorReason());
+    Serial.println("\"}");
+  }
 }
